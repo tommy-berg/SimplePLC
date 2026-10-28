@@ -32,6 +32,10 @@ bool validUserName(const std::string& name) {
 
 constexpr auto kSessionLifetime = std::chrono::hours(24 * 7);
 constexpr size_t kMaxSessions = 1000;
+/// Per user: a new session beyond these ends the user's oldest, so nobody can push others out of the table.
+constexpr size_t kMaxSessionsPerUser = 20;
+/// Wrong passwords for all user names of one address together: guessing many names must not multiply the limit.
+constexpr int kMaxLoginFailuresPerAddress = 20;
 constexpr auto kFailureWindow = std::chrono::minutes(10);
 constexpr auto kBlockTime = std::chrono::seconds(30);
 /// A SIMPLEPLC_TOKEN this long cannot be found by trying (the start-up warning asks for it).
@@ -48,6 +52,20 @@ std::string lower(std::string_view s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
     return out;
+}
+
+/// A setup code as typed: without the spaces around it and in lower case (codes are hex, which has no case).
+std::string typedCode(std::string_view code) {
+    size_t start = code.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos) return {};
+    size_t end = code.find_last_not_of(" \t\r\n");
+    return lower(code.substr(start, end - start + 1));
+}
+
+/// The failure count of one user name from one address. Names are compared as typed elsewhere, but counted
+/// without case, so "Admin" and "admin" share one limit; a long junk name counts by its first 64 bytes.
+std::string loginKey(const std::string& clientAddress, const std::string& name) {
+    return clientAddress + "\n" + lower(std::string_view(name).substr(0, 64));
 }
 
 /// Passwords of 8 or more characters that lists of leaked passwords put first; an administrator of
@@ -190,25 +208,28 @@ std::string Auth::setupToken() const {
     return users_.empty() ? setupToken_ : std::string();
 }
 
-std::expected<std::string, std::string> Auth::setup(std::string_view setupToken, const std::string& user,
-                                                    const std::string& password, const std::string& clientAddress) {
-    if (!validUserName(user)) return std::unexpected("the user name may use letters, digits and _ - . @");
-    if (auto problem = checkPassword(password, user)) return std::unexpected(*problem);
+std::expected<std::string, AuthError> Auth::setup(std::string_view setupToken, const std::string& user,
+                                                  const std::string& password, const std::string& clientAddress) {
+    if (!validUserName(user)) return std::unexpected(AuthError(AuthError::Invalid, "the user name may use letters, digits and _ - . @"));
+    if (auto problem = checkPassword(password, user)) return std::unexpected(AuthError(AuthError::Invalid, *problem));
     // Check the code before the slow hash, so anonymous requests cannot burn CPU
     {
         std::lock_guard lock(mutex_);
         if (SetupCodeCheck check = checkSetupCodeLocked(setupToken, clientAddress); check.result != SetupCodeCheck::Ok) {
-            return std::unexpected(check.message);
+            AuthError::Kind kind = check.result == SetupCodeCheck::Done      ? AuthError::Done
+                                   : check.result == SetupCodeCheck::Blocked ? AuthError::Blocked
+                                                                             : AuthError::Wrong;
+            return std::unexpected(AuthError(kind, check.message, blockedForLocked(Attempt::Password, clientAddress)));
         }
     }
     User created = makeUser(user, password, Role::Admin);  // slow; outside the lock
 
     std::lock_guard lock(mutex_);
-    if (!users_.empty()) return std::unexpected("setup is already done");  // a parallel request won
+    if (!users_.empty()) return std::unexpected(AuthError(AuthError::Done, "setup is already done"));  // a parallel request won
     users_.push_back(created);
     if (auto ok = saveLocked(); !ok) {
         users_.clear();
-        return std::unexpected(ok.error());
+        return std::unexpected(AuthError(AuthError::Invalid, ok.error()));
     }
     setupToken_.clear();
     log::write(log::Level::Info, "web", "", std::format("administrator '{}' created", user));
@@ -226,7 +247,8 @@ Auth::SetupCodeCheck Auth::checkSetupCodeLocked(std::string_view setupToken, con
     if (auto wait = blockedForLocked(Attempt::Password, clientAddress)) {
         return {SetupCodeCheck::Blocked, std::format("too many failed attempts; try again in {} seconds", wait)};
     }
-    if (!crypto::constantTimeEqual(setupToken, setupToken_)) {
+    // As a person types it from the console: any case, spaces around it
+    if (!crypto::constantTimeEqual(typedCode(setupToken), setupToken_)) {
         recordFailureLocked(Attempt::Password, clientAddress);
         return {SetupCodeCheck::Wrong, kWrongSetupCode};
     }
@@ -236,7 +258,22 @@ Auth::SetupCodeCheck Auth::checkSetupCodeLocked(std::string_view setupToken, con
 std::string Auth::newSessionLocked(const User& user) {
     auto now = Clock::now();
     std::erase_if(sessions_, [&](const auto& s) { return s.second.expires < now; });
-    if (sessions_.size() >= kMaxSessions) sessions_.erase(sessions_.begin());
+    // A full table (or a user's full share of it) ends that user's oldest session: signing in again and again
+    // must never sign anyone else out. Only many users together can fill it; then the oldest of all goes
+    auto oldest = [&](bool sameUser) {
+        auto found = sessions_.end();
+        for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+            if (sameUser && it->second.user != user.name) continue;
+            if (found == sessions_.end() || it->second.expires < found->second.expires) found = it;
+        }
+        return found;
+    };
+    size_t theirs = static_cast<size_t>(std::count_if(sessions_.begin(), sessions_.end(), [&](const auto& s) { return s.second.user == user.name; }));
+    if (theirs >= kMaxSessionsPerUser || (sessions_.size() >= kMaxSessions && theirs > 0)) {
+        sessions_.erase(oldest(true));
+    } else if (sessions_.size() >= kMaxSessions) {
+        sessions_.erase(oldest(false));
+    }
     std::string id = randomHex(32);
     sessions_[id] = {user.name, user.role, now + kSessionLifetime};
     return id;
@@ -249,18 +286,71 @@ int64_t Auth::blockedForLocked(Attempt kind, const std::string& clientAddress) {
     return std::chrono::duration_cast<std::chrono::seconds>(it->second.blockedUntil - now).count() + 1;
 }
 
+int Auth::limitFor(Attempt kind) {
+    // Generated tokens cannot be guessed; the limit protects a short SIMPLEPLC_TOKEN
+    return kind == Attempt::Token ? 10 : 5;
+}
+
 void Auth::recordFailureLocked(Attempt kind, const std::string& clientAddress) {
+    recordFailureLocked({kind, clientAddress, limitFor(kind)});
+}
+
+void Auth::recordFailureLocked(const Limit& limit) {
     auto now = Clock::now();
     if (failures_.size() > 10000) {
-        std::erase_if(failures_, [&](const auto& f) { return now - f.second.first > kFailureWindow && f.second.blockedUntil <= now; });
+        std::erase_if(failures_, [&](const auto& f) {
+            return now - f.second.first > kFailureWindow && f.second.blockedUntil <= now && f.second.inFlight == 0;
+        });
     }
-    // Generated tokens cannot be guessed; the limit protects a short SIMPLEPLC_TOKEN
-    int limit = kind == Attempt::Token ? 10 : 5;
-    Failures& f = failures_[{kind, clientAddress}];
-    if (now - f.first > kFailureWindow) f = {0, now, {}};
-    if (++f.count >= limit) {
+    Failures& f = failures_[{limit.kind, limit.key}];
+    if (now - f.first > kFailureWindow) {
+        f.count = 0;
+        f.first = now;
+    }
+    if (++f.count >= limit.most) {
         f.blockedUntil = now + kBlockTime;
         f.count = 0;
+    }
+}
+
+std::optional<AuthError> Auth::beginAttemptLocked(const std::vector<Limit>& limits, const std::string& blockedMessage) {
+    for (const Limit& l : limits) {
+        if (auto wait = blockedForLocked(l.kind, l.key)) {
+            return AuthError(AuthError::Blocked, std::format("{}; try again in {} seconds", blockedMessage, wait), wait);
+        }
+    }
+    auto now = Clock::now();
+    for (const Limit& l : limits) {
+        auto it = failures_.find({l.kind, l.key});
+        if (it == failures_.end()) continue;
+        int failed = now - it->second.first > kFailureWindow ? 0 : it->second.count;
+        // The checks running now may all fail: together with the failures so far they must stay within the limit
+        if (failed + it->second.inFlight >= l.most) {
+            return AuthError(AuthError::Busy, "too many attempts are being checked at once; try again in a moment", 1);
+        }
+    }
+    for (const Limit& l : limits) {
+        Failures& f = failures_[{l.kind, l.key}];
+        if (f.count == 0 && f.inFlight == 0) f.first = now;
+        f.inFlight++;
+    }
+    return std::nullopt;
+}
+
+void Auth::endAttemptLocked(const std::vector<Limit>& limits, bool failed) {
+    for (const Limit& l : limits) {
+        auto it = failures_.find({l.kind, l.key});
+        if (it != failures_.end() && it->second.inFlight > 0) it->second.inFlight--;
+    }
+    if (failed) {
+        for (const Limit& l : limits) recordFailureLocked(l);
+        return;
+    }
+    // Success clears only its own count (one user name from one address): another name's failures stay counted
+    if (!limits.empty()) {
+        auto it = failures_.find({limits.front().kind, limits.front().key});
+        if (it != failures_.end() && it->second.inFlight == 0 && it->second.blockedUntil <= Clock::now()) failures_.erase(it);
+        else if (it != failures_.end()) it->second.count = 0;
     }
 }
 
@@ -274,17 +364,15 @@ void Auth::recordFailure(Attempt kind, const std::string& clientAddress) {
     recordFailureLocked(kind, clientAddress);
 }
 
-std::expected<std::string, std::string> Auth::login(const std::string& name, const std::string& password,
-                                                    const std::string& clientAddress) {
+std::expected<std::string, AuthError> Auth::login(const std::string& name, const std::string& password,
+                                                  const std::string& clientAddress) {
+    // This name from this address, and every name from this address together
+    std::vector<Limit> limits = {{Attempt::Login, loginKey(clientAddress, name), limitFor(Attempt::Login)},
+                                 {Attempt::Login, clientAddress, kMaxLoginFailuresPerAddress}};
     std::optional<User> user;
     {
         std::lock_guard lock(mutex_);
-        if (auto wait = blockedForLocked(Attempt::Password, clientAddress)) {
-            return std::unexpected(std::format("too many failed attempts; try again in {} seconds", wait));
-        }
-        // Count the attempt before the slow check: parallel requests must not all get past the limit.
-        // A successful login clears the count.
-        recordFailureLocked(Attempt::Password, clientAddress);
+        if (auto refused = beginAttemptLocked(limits, "too many failed attempts")) return std::unexpected(*refused);
         for (const User& u : users_) {
             if (u.name == name) user = u;
         }
@@ -295,12 +383,12 @@ std::expected<std::string, std::string> Auth::login(const std::string& name, con
                    : (verify(User{"", Role::Viewer, "00", std::string(64, '0'), kIterations, 0}, password), false);
 
     std::lock_guard lock(mutex_);
+    endAttemptLocked(limits, !ok);
     if (!ok) {
         std::string who = validUserName(name) ? std::format("'{}'", name) : std::string("an invalid user name");
         log::write(log::Level::Warn, "web", "", std::format("failed login for {} from {}", who, clientAddress));
-        return std::unexpected("wrong user name or password");
+        return std::unexpected(AuthError(AuthError::Wrong, "wrong user name or password"));
     }
-    failures_.erase({Attempt::Password, clientAddress});
     return newSessionLocked(*user);
 }
 
@@ -320,7 +408,7 @@ std::optional<Principal> Auth::session(const std::string& session) {
     }
     // The user may have been removed or demoted since login
     for (const User& u : users_) {
-        if (u.name == it->second.user) return Principal{u.name, u.role, false, session, {}};
+        if (u.name == it->second.user) return Principal{u.name, u.role, false, session, {}, u.name};
     }
     sessions_.erase(it);
     return std::nullopt;
@@ -339,7 +427,8 @@ std::optional<Principal> Auth::token(std::string_view bearer) {
             // for a file write under this lock; flush() writes it once a minute and at shutdown
             t.info.lastUsedMs = epochMs();
             lastUsedDirty_ = true;
-            return Principal{t.info.name, t.info.role, true, {}, {}};
+            // Whose it is, as removeUser decides it (a token from before creators were recorded: the one it names)
+            return Principal{t.info.name, t.info.role, true, {}, {}, t.info.creatorUser ? *t.info.creatorUser : t.info.createdBy};
         }
     }
     return std::nullopt;
@@ -359,24 +448,34 @@ std::vector<UserInfo> Auth::users() const {
     return out;
 }
 
-std::expected<void, std::string> Auth::addUser(const std::string& name, const std::string& password, Role role) {
-    if (!validUserName(name)) return std::unexpected("the user name may use letters, digits and _ - . @");
-    if (auto problem = checkPassword(password, name)) return std::unexpected(*problem);
+std::expected<void, AuthError> Auth::addUser(const std::string& name, const std::string& password, Role role) {
+    if (!validUserName(name)) return std::unexpected(AuthError(AuthError::Invalid, "the user name may use letters, digits and _ - . @"));
+    if (auto problem = checkPassword(password, name)) return std::unexpected(AuthError(AuthError::Invalid, *problem));
     User user = makeUser(name, password, role);
     std::lock_guard lock(mutex_);
     for (const User& u : users_) {
-        if (u.name == name) return std::unexpected(std::format("user '{}' already exists", name));
+        if (u.name == name) {
+            return std::unexpected(AuthError(AuthError::Exists, std::format("user '{}' already exists; choose another name, or change "
+                                                                            "that user's password", name)));
+        }
     }
     users_.push_back(user);
-    return saveLocked();
+    if (auto ok = saveLocked(); !ok) {
+        users_.pop_back();
+        return std::unexpected(AuthError(AuthError::Invalid, ok.error()));
+    }
+    return {};
 }
 
-std::expected<std::vector<TokenInfo>, std::string> Auth::removeUser(const std::string& name) {
+std::expected<std::vector<TokenInfo>, AuthError> Auth::removeUser(const std::string& name) {
     std::lock_guard lock(mutex_);
     auto it = std::find_if(users_.begin(), users_.end(), [&](const User& u) { return u.name == name; });
-    if (it == users_.end()) return std::unexpected(std::format("no user named '{}'", name));
+    if (it == users_.end()) return std::unexpected(AuthError(AuthError::NotFound, std::format("no user named '{}'", name)));
     auto admins = std::count_if(users_.begin(), users_.end(), [](const User& u) { return u.role == Role::Admin; });
-    if (it->role == Role::Admin && admins == 1) return std::unexpected("the last administrator cannot be removed");
+    if (it->role == Role::Admin && admins == 1) {
+        return std::unexpected(AuthError(AuthError::Invalid, "the last administrator cannot be removed; make another user an "
+                                                             "administrator first"));
+    }
     users_.erase(it);
     std::erase_if(sessions_, [&](const auto& s) { return s.second.user == name; });
     // Removing a person ends their access, including the tokens they created (a token created before the
@@ -387,35 +486,39 @@ std::expected<std::vector<TokenInfo>, std::string> Auth::removeUser(const std::s
         if (theirs) revoked.push_back(t.info);
         return theirs;
     });
-    if (auto ok = saveLocked(); !ok) return std::unexpected(ok.error());
+    if (auto ok = saveLocked(); !ok) return std::unexpected(AuthError(AuthError::Invalid, ok.error()));
     log::write(log::Level::Info, "web", "", std::format("user '{}' removed{}", name,
                                                          revoked.empty() ? "" : std::format(" with {} token(s)", revoked.size())));
     return revoked;
 }
 
-std::expected<void, std::string> Auth::setPassword(const std::string& name, const std::string& password,
-                                                   const std::string& keepSession,
-                                                   const std::optional<std::string>& currentPassword) {
-    if (auto problem = checkPassword(password, name)) return std::unexpected(*problem);
+std::expected<void, AuthError> Auth::setPassword(const std::string& name, const std::string& password,
+                                                 const std::string& keepSession,
+                                                 const std::optional<std::string>& currentPassword) {
+    {
+        std::lock_guard lock(mutex_);
+        if (std::none_of(users_.begin(), users_.end(), [&](const User& u) { return u.name == name; })) {
+            return std::unexpected(AuthError(AuthError::NotFound, std::format("no user named '{}'", name)));
+        }
+    }
+    if (auto problem = checkPassword(password, name)) return std::unexpected(AuthError(AuthError::Invalid, *problem));
     if (currentPassword) {
         // Re-authentication: an unattended session must not be able to lock the owner out. Limited like
         // logins (per user), so a stolen session cannot try passwords here instead
         std::optional<User> user;
-        std::string key = "user:" + name;
+        std::vector<Limit> limits = {{Attempt::Password, "user:" + name, limitFor(Attempt::Password)}};
         {
             std::lock_guard lock(mutex_);
-            if (auto wait = blockedForLocked(Attempt::Password, key)) {
-                return std::unexpected(std::format("too many wrong current passwords; try again in {} seconds", wait));
-            }
-            recordFailureLocked(Attempt::Password, key);
+            if (auto refused = beginAttemptLocked(limits, "too many wrong current passwords")) return std::unexpected(*refused);
             for (const User& u : users_) {
                 if (u.name == name) user = u;
             }
         }
-        if (!user) return std::unexpected(std::format("no user named '{}'", name));
-        if (!verify(*user, *currentPassword)) return std::unexpected("the current password is not correct");
+        bool ok = user && verify(*user, *currentPassword);
         std::lock_guard lock(mutex_);
-        failures_.erase({Attempt::Password, key});
+        endAttemptLocked(limits, !ok);
+        if (!user) return std::unexpected(AuthError(AuthError::NotFound, std::format("no user named '{}'", name)));
+        if (!ok) return std::unexpected(AuthError(AuthError::Wrong, "the current password is not correct"));
     }
     std::vector<uint8_t> salt = crypto::randomBytes(16);
     std::string hash = crypto::toHex(crypto::pbkdf2Sha256(password, salt, kIterations));
@@ -427,10 +530,11 @@ std::expected<void, std::string> Auth::setPassword(const std::string& name, cons
             u.iterations = kIterations;
             // Whoever knew the old password is signed out
             std::erase_if(sessions_, [&](const auto& s) { return s.second.user == name && s.first != keepSession; });
-            return saveLocked();
+            if (auto ok = saveLocked(); !ok) return std::unexpected(AuthError(AuthError::Invalid, ok.error()));
+            return {};
         }
     }
-    return std::unexpected(std::format("no user named '{}'", name));
+    return std::unexpected(AuthError(AuthError::NotFound, std::format("no user named '{}'", name)));
 }
 
 std::vector<TokenInfo> Auth::tokens() const {
@@ -459,13 +563,13 @@ std::expected<std::pair<TokenInfo, std::string>, std::string> Auth::createToken(
     return std::pair{info, secret};
 }
 
-Auth::PairingCode Auth::newPairingCode() {
+Auth::PairingCode Auth::newPairingCode(const std::string& createdBy, const std::string& owner) {
     // 32 symbols without look-alikes: a random byte's low 5 bits pick one uniformly (40 bits in all)
     static constexpr std::string_view kAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     std::string code;
     for (uint8_t b : crypto::randomBytes(8)) code += kAlphabet[b & 31u];
     std::lock_guard lock(mutex_);
-    pairing_ = {code, epochMs() + std::chrono::duration_cast<std::chrono::milliseconds>(kPairingValidity).count()};
+    pairing_ = {code, epochMs() + std::chrono::duration_cast<std::chrono::milliseconds>(kPairingValidity).count(), createdBy, owner};
     return pairing_;
 }
 
@@ -481,6 +585,7 @@ std::expected<std::pair<TokenInfo, std::string>, std::pair<int, std::string>> Au
         if (c == ' ' || c == '-') continue;
         given += (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
     }
+    PairingCode used;
     {
         std::lock_guard lock(mutex_);
         if (auto wait = blockedForLocked(Attempt::Password, clientAddress)) {
@@ -492,9 +597,12 @@ std::expected<std::pair<TokenInfo, std::string>, std::pair<int, std::string>> Au
             return std::unexpected(std::pair{403, std::string("the pairing code is not correct or has expired; create a new one on the "
                                                               "device (its panel, or POST /api/v1/pairing)")});
         }
+        used = pairing_;
         pairing_ = {};  // once
     }
-    auto created = createToken("fleet:" + fleet, Role::Admin, "pairing");
+    // The fleet's token belongs to whoever made the code: removing that user ends the fleet's access too
+    auto created = createToken("fleet:" + fleet, Role::Admin,
+                               used.createdBy.empty() ? std::string("pairing") : std::format("{} (pairing code)", used.createdBy), used.owner);
     if (!created) return std::unexpected(std::pair{422, created.error()});
     return *created;
 }

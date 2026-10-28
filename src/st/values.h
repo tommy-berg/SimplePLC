@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <expected>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -21,5 +23,22 @@ nlohmann::json variableJson(const vm::Image& image, const vm::VarEntry& v, const
 /// The bytes a variable holds for an ST literal (TRUE, 42, -1.5, T#2s, 'text'); an error if it does not fit.
 std::expected<std::vector<uint8_t>, std::string> literalBytes(const vm::Image& image, const vm::VarEntry& v,
                                                               const std::string& text);
+
+/// A variable's bytes as they are, in hex (two lower-case digits per byte): for an entry without a literal
+/// of its own, such as an array listed as one entry (kind Array, text "(array)"), whose definition is
+/// `v.typeSig`. Keep the signature with the bytes.
+std::string variableHex(const vm::VarEntry& v, const uint8_t* data);
+
+/// The bytes for `v` from `hex` as variableHex wrote them, if `typeSig` (kept with them) is `v.typeSig`:
+/// the same definition, so the same bytes mean the same values. An error when the signature differs,
+/// the length is not `v.size` bytes or a digit is not hex.
+std::expected<std::vector<uint8_t>, std::string> hexBytes(const vm::VarEntry& v, std::string_view typeSig,
+                                                          std::string_view hex);
+
+/// A retained entry stored as variableHex and its type signature, put into `data` (the image's data block)
+/// whatever form the image lists the variable in now: vm::restoreBytes on the decoded bytes. Returns how
+/// many leaves it wrote, or why none.
+std::expected<uint64_t, std::string> restoreHex(const vm::Image& image, uint8_t* data, std::string_view path,
+                                                std::string_view typeSig, std::string_view hex);
 
 }  // namespace simpleplc::st

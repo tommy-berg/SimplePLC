@@ -79,10 +79,12 @@ void TcpServer::run() {
     }
     std::vector<net::PollFd> fds;
     while (running_) {
+        auto started = Clock::now();
+        bool accepting = started >= acceptPausedUntil_;
         fds.clear();
         fds.push_back({});
         fds[0].fd = listener_.get();
-        fds[0].events = POLLIN;
+        fds[0].events = accepting ? POLLIN : 0;
         for (const auto& c : connections_) {
             net::PollFd pfd{};
             pfd.fd = c->socket.get();
@@ -91,7 +93,12 @@ void TcpServer::run() {
         }
 
         // The timeout bounds how long stop() waits and how late timeouts fire
-        int ready = net::poll(fds.data(), fds.size(), 100);
+        int wait = 100;
+        if (!accepting) {
+            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(acceptPausedUntil_ - started).count();
+            wait = static_cast<int>(std::clamp<long long>(left, 1, 100));
+        }
+        int ready = net::poll(fds.data(), fds.size(), wait);
         if (ready < 0 && !net::isInterrupted(net::lastError())) {
             log_.error("Modbus poll failed: {}", net::errorText(net::lastError()));
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -110,7 +117,7 @@ void TcpServer::run() {
                     if (!flush(c)) c.closing = true;
                 }
             }
-            if (fds[0].revents & POLLIN) accept();
+            if (accepting && (fds[0].revents & POLLIN)) accept();
         }
 
         expire(Clock::now());
@@ -128,8 +135,38 @@ void TcpServer::accept() {
         net::Socket sock = net::accept(listener_.get());
         if (!sock) {
             int err = net::lastError();
-            if (!net::isWouldBlock(err) && !net::isInterrupted(err)) {
-                log_.warn("Modbus accept failed: {}", net::errorText(err));
+            if (net::isWouldBlock(err) || net::isInterrupted(err)) return;
+            // A client that reset before it was accepted (ECONNABORTED, EPROTO) concerns that one connection only: the
+            // next is accepted at once. Anything else (out of descriptors or memory) leaves the connection queued, so
+            // the listener stays readable: try again in 100 ms, not at once (that would spin, a warning each time),
+            // and say so once a minute
+            auto now = Clock::now();
+            if (net::isConnectionAborted(err)) {
+                acceptFailures_++;
+                if (now - lastAcceptWarning_ >= std::chrono::minutes(1)) {
+                    log_.warn("Modbus accept failed: {} ({} attempt{} since the last warning)", net::errorText(err),
+                              acceptFailures_, acceptFailures_ == 1 ? "" : "s");
+                    lastAcceptWarning_ = now;
+                    acceptFailures_ = 0;
+                }
+                continue;
+            }
+            acceptPausedUntil_ = now + std::chrono::milliseconds(100);
+            acceptFailures_++;
+            if (now - lastAcceptWarning_ >= std::chrono::minutes(1)) {
+                if (net::isOutOfDescriptors(err)) {
+                    uint64_t limit = net::openFileLimit();
+                    log_.warn("Modbus cannot accept connections: {} (the process may open {} files); clients wait until one closes. "
+                              "Raise the limit (ulimit -n, LimitNOFILE= in systemd, docker run --ulimit nofile=) or lower "
+                              "max_connections ({}); {} attempt{} since the last warning",
+                              net::errorText(err), limit ? std::to_string(limit) : std::string("a limited number of"),
+                              options_.maxConnections, acceptFailures_, acceptFailures_ == 1 ? "" : "s");
+                } else {
+                    log_.warn("Modbus accept failed: {}; trying again every 100 ms ({} attempt{} since the last warning)",
+                              net::errorText(err), acceptFailures_, acceptFailures_ == 1 ? "" : "s");
+                }
+                lastAcceptWarning_ = now;
+                acceptFailures_ = 0;
             }
             return;
         }
@@ -195,11 +232,13 @@ bool TcpServer::receive(Connection& c) {
         std::span<const uint8_t> pdu(c.rx.data() + offset + kMbapSize, length - 1u);
         std::vector<uint8_t> response = handleRequest(pdu, image_, *identity);
 
-        uint16_t responseLength = static_cast<uint16_t>(response.size() + 1);
-        c.tx.insert(c.tx.end(), {c.rx[offset], c.rx[offset + 1], 0, 0,
-                                 static_cast<uint8_t>(responseLength >> 8),
-                                 static_cast<uint8_t>(responseLength & 0xFF), c.rx[offset + 6]});
-        c.tx.insert(c.tx.end(), response.begin(), response.end());
+        if (!response.empty()) {  // empty: a function code reserved for exception responses, not answered
+            uint16_t responseLength = static_cast<uint16_t>(response.size() + 1);
+            c.tx.insert(c.tx.end(), {c.rx[offset], c.rx[offset + 1], 0, 0,
+                                     static_cast<uint8_t>(responseLength >> 8),
+                                     static_cast<uint8_t>(responseLength & 0xFF), c.rx[offset + 6]});
+            c.tx.insert(c.tx.end(), response.begin(), response.end());
+        }
         offset += frameSize;
 
         c.lastRequest = Clock::now();
@@ -207,13 +246,15 @@ bool TcpServer::receive(Connection& c) {
         c.requests++;
         requests_++;
         lastRequest_ = c.lastRequest;
-        if (response[0] & 0x80) exceptions_++;
+        if (response.empty() || (response[0] & 0x80)) exceptions_++;
     }
     c.rx.erase(c.rx.begin(), c.rx.begin() + static_cast<std::ptrdiff_t>(offset));
 
+    // The frame timer measures the frame that is incomplete now: it starts again whenever a frame completed, so a
+    // client that pipelines (and always has the start of its next request in flight) is not taken for a stalled one
     if (c.rx.empty()) {
         c.frameStarted = {};
-    } else if (c.frameStarted == Clock::time_point{}) {
+    } else if (offset > 0 || c.frameStarted == Clock::time_point{}) {
         c.frameStarted = Clock::now();
     }
 

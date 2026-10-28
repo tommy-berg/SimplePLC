@@ -34,7 +34,17 @@ struct ApiError : std::runtime_error {
     int status;
     std::string code;  ///< "not_found", "invalid", "conflict", "forbidden", ...
     json details;
+    int64_t retryAfterS = 0;  ///< with 429 or 503: seconds to wait, sent as Retry-After
 };
+
+/// An Auth refusal as the API answers it: 404 not_found, 409 conflict, 429 too_many_attempts (with Retry-After),
+/// otherwise 422 invalid.
+ApiError authFailure(const AuthError& error);
+
+/// Whether this device has `address`: one of its own IP addresses (it can listen there), a loopback one,
+/// "localhost", or a wildcard ("0.0.0.0", "::"). Host names other than localhost are not resolved, and "" or "*"
+/// is no address: the web server cannot listen there.
+bool isOwnAddress(std::string_view address);
 
 /// Conditions of a configuration change (REST: If-Match, ?force=1, "create": true; MCP: config_version,
 /// force and create).
@@ -69,6 +79,7 @@ public:
     json status() const;
     json logs(uint64_t since, const std::string& level, const std::string& plc, size_t limit) const;
     json settings() const;
+    /// A web.listen that is not one of this device's addresses is refused (after a restart the panel would be gone).
     json updateSettings(const json& body, const Principal* by = nullptr);
     json examples() const;
     json example(const std::string& name) const;
@@ -151,7 +162,8 @@ public:
 
     // Modbus client, for checking devices from the outside
     json modbusRead(const json& body) const;
-    json modbusWrite(const json& body) const;
+    /// A write to another device is a change too: recorded as a "write" event by `by`.
+    json modbusWrite(const json& body, const Principal* by = nullptr) const;
 
     // Events, devices and adoption (contracts R1, R4, R6)
     /// setVariables and deleteProgram, recorded as made by `by`.
@@ -163,7 +175,8 @@ public:
     json probe(const std::string& id, const json& body) const;
     /// Public: what this is, for a fleet adopting it ({product, version, plc, needs_setup}).
     json hello() const;
-    /// A new pairing code for a fleet (replaces the one before): {code, expires_ms}.
+    /// A new pairing code for a fleet (replaces the one before): {code, expires_ms}. The fleet's token it gives
+    /// belongs to the user `by` acts for, so removing that user revokes it.
     json pairingCode(const Principal* by = nullptr);
     /// Public: trades a pairing code for an admin token named "fleet:<fleet>": {token, plc}.
     json pair(const json& body, const std::string& clientAddress);

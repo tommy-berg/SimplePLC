@@ -102,6 +102,12 @@ private:
     std::chrono::steady_clock::time_point lastRequest_{};
     uint16_t port_ = 0;
     std::chrono::steady_clock::time_point lastRejectLog_{};
+
+    // Server thread only: accept() failing for want of file descriptors (the connection stays queued, so the
+    // listener stays readable) pauses accepting instead of spinning, with one warning a minute
+    std::chrono::steady_clock::time_point acceptPausedUntil_{};
+    std::chrono::steady_clock::time_point lastAcceptWarning_{};
+    uint64_t acceptFailures_ = 0;  ///< since the last warning
 };
 
 }  // namespace simpleplc::modbus

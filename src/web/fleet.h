@@ -16,6 +16,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "app/log.h"
+
 namespace httplib {
 class Client;
 }
@@ -95,12 +97,14 @@ public:
         int status;
         std::string code;
         std::string message;
+        int64_t retryAfterS = 0;  ///< with 429: how long the device makes the fleet wait (sent on as Retry-After)
     };
     /// The address of the device that runs `plcId`; 404 when none does, 409 when several do.
     std::expected<std::string, Failure> deviceFor(const std::string& plcId) const;
     /// A device other than `url` whose PLC has this id (renaming to it would make it ambiguous).
     std::optional<std::string> otherDeviceWith(const std::string& plcId, const std::string& url) const;
-    /// Whether requests can go to the device now: 503 while the poller finds it offline or refusing the token.
+    /// Whether requests can go to the device now: 503 device_offline while the poller cannot reach it, 502
+    /// device_refused while it refuses the fleet's token (as when a request finds that out).
     std::expected<void, Failure> available(const std::string& url) const;
     /// Polls one device now (after a change made through the fleet, e.g. a renamed PLC).
     void refresh(const std::string& url);
@@ -109,10 +113,11 @@ public:
     json devices() const;
     /// Adopts a device: {url, code} trades the device's pairing code for a token, {url, token} takes an admin
     /// token as it is. The device must be a SimplePLC whose PLC id no other device has. It is stored and polled
-    /// at once. Answers the device as devices() lists it.
-    std::expected<json, Failure> addDevice(const json& body);
+    /// at once. Answers the device as devices() lists it. Recorded as an "access" event by `by`.
+    std::expected<json, Failure> addDevice(const json& body, const log::Author& by = log::Author::system());
     /// Removes the device whose PLC is `plcId` and, when it is reachable, revokes the fleet's token on it.
-    std::expected<json, Failure> removeDevice(const std::string& plcId);
+    /// Recorded as an "access" event by `by`.
+    std::expected<json, Failure> removeDevice(const std::string& plcId, const log::Author& by = log::Author::system());
 
     struct Reply {
         int status = 0;
@@ -143,6 +148,7 @@ private:
         bool everReached = false;
         bool warned = false;      ///< its being unreachable is in the log
         std::string error;
+        int64_t seenMs = 0;       ///< when it last answered (Unix time, ms); 0: never
         json plc;                 ///< last summary of its PLC (checked: an object with a valid id)
         uint64_t logSeq = 0;      ///< the newest of its log records the fleet has copied
         bool logsStarted = false;

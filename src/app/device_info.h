@@ -1,6 +1,8 @@
 #pragma once
 #include <chrono>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -16,5 +18,9 @@ namespace simpleplc {
  * on Windows. Anything a platform does not offer is null.
  */
 nlohmann::json collectDeviceInfo(const std::filesystem::path& dataDir, std::chrono::steady_clock::time_point started);
+
+/// This device's IP addresses as text: of interfaces that are up, without loopback and IPv6 link-local ones (the
+/// addresses of the Device page's interfaces).
+std::vector<std::string> deviceAddresses();
 
 }  // namespace simpleplc

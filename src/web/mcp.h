@@ -34,6 +34,25 @@ public:
     /// MCP protocol versions this server speaks (the MCP-Protocol-Version header).
     static bool supportsProtocol(std::string_view version);
     static std::string supportedProtocols();
+    /// Whether JSON-RPC batches belong to a protocol version: they were removed in 2025-06-18. An empty version
+    /// (not known yet) has them, as 2025-03-26 does.
+    static bool allowsBatches(std::string_view protocolVersion);
+
+    /// At most this many messages in one JSON-RPC batch.
+    static constexpr size_t kMaxBatch = 32;
+    /// Once a batch's answers hold this many bytes, its remaining messages are not run: each request among them
+    /// gets an error saying so. One answer is never cut (a single message may answer more).
+    static constexpr size_t kMaxBatchAnswer = 1024 * 1024;
+
+    /// The answer to a JSON-RPC batch, serialised.
+    struct BatchAnswer {
+        std::optional<std::string> body;  ///< none when every message was a notification
+        bool refused = false;             ///< the batch as a whole was refused: `body` is one error
+    };
+    /// Answers a batch (an array of messages) under the limits above. Refused as a whole, with one error
+    /// (-32600): an empty batch, one of more than kMaxBatch messages, or any batch when `protocolVersion`
+    /// (the session's, empty when not known) has none.
+    BatchAnswer handleBatch(const json& batch, const Principal& principal, std::string_view protocolVersion);
 
     struct Tool {
         std::string name;

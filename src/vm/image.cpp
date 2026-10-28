@@ -154,6 +154,47 @@ public:
         for (const LineEntry& l : img_.lines) {
             if (l.pc > img_.code.size()) return fail("line table outside the code");
         }
+        return checkTypes();
+    }
+
+    /// Every layout lies within its own size, parts within the whole, and the program instance's layout
+    /// is the instance: a transfer that follows them stays inside the data block.
+    std::expected<void, std::string> checkTypes() const {
+        const std::vector<TypeNode>& types = img_.types;
+        if (img_.root >= types.size()) return fail("no layout of the program instance");
+        for (size_t i = 0; i < types.size(); i++) {
+            const TypeNode& n = types[i];
+            bool ok = true;
+            switch (n.kind) {
+                case TypeNode::Kind::Scalar:
+                    ok = n.scalar == static_cast<uint8_t>(TypeKind::String) ? n.size >= 2 && n.size <= 65537
+                                                                             : kindSize(n.scalar) != 0 && kindSize(n.scalar) == n.size;
+                    ok = ok && (!n.hasRange || (st::isInteger(static_cast<TypeKind>(n.scalar)) && n.low <= n.high));
+                    break;
+                case TypeNode::Kind::Array: {
+                    uint64_t count = 1;
+                    ok = n.element < i && !n.dims.empty() && n.dims.size() <= 8;
+                    for (const st::ArrayDim& d : n.dims) {
+                        ok = ok && d.low <= d.high && d.count() <= (uint64_t{1} << 32);
+                        count *= ok ? d.count() : 1;
+                        ok = ok && count <= (uint64_t{1} << 32);
+                    }
+                    ok = ok && n.stride >= types[n.element].size && count * n.stride <= n.size;
+                    break;
+                }
+                case TypeNode::Kind::Struct:
+                case TypeNode::Kind::Block:
+                    for (const TypeNode::Member& m : n.members) {
+                        ok = ok && m.node < i && uint64_t{m.offset} + types[m.node].size <= n.size;
+                    }
+                    break;
+                default:
+                    ok = false;
+            }
+            if (!ok) return fail(std::format("type layout {} is not consistent", i));
+        }
+        const TypeNode& root = types[img_.root];
+        if (root.kind != TypeNode::Kind::Block || root.size != img_.instanceSize) return fail("the program instance's layout differs");
         return {};
     }
 
@@ -294,6 +335,47 @@ private:
                 case Op::Count_: ok = false; break;
             }
             if (!ok) return bad(pc, std::format("invalid operands for instruction {}", static_cast<int>(in.op)));
+        }
+        return checkCatches(p);
+    }
+
+    /// Try and EndTry pair up on every path: each instruction is reached with one number of open
+    /// catches, EndTry only closes one that is open, and Ret leaves none open (else a later fault would
+    /// resume in a handler of a POU that has returned). A handler runs with the catches open at its Try.
+    std::expected<void, std::string> checkCatches(uint32_t p) {
+        const PouEntry& pe = img_.pous[p];
+        constexpr int kMaxOpen = 1 << 16;
+        std::vector<int> open(pe.codeEnd - pe.codeBegin, -1);
+        std::vector<uint32_t> work;
+        auto reach = [&](uint32_t pc, int n) -> bool {
+            if (pc < pe.codeBegin || pc >= pe.codeEnd) return false;
+            int& at = open[pc - pe.codeBegin];
+            if (at == -1) {
+                at = n;
+                work.push_back(pc);
+                return true;
+            }
+            return at == n;
+        };
+        reach(pe.codeBegin, 0);
+        while (!work.empty()) {
+            uint32_t pc = work.back();
+            work.pop_back();
+            const Insn& in = img_.code[pc];
+            int n = open[pc - pe.codeBegin];
+            bool ok = true;
+            switch (in.op) {
+                case Op::Try: ok = n < kMaxOpen && reach(in.a, n) && reach(pc + 1, n + 1); break;
+                case Op::EndTry: ok = n > 0 && reach(pc + 1, n - 1); break;
+                case Op::Ret: ok = n == 0; break;
+                case Op::Jmp: ok = reach(in.a, n); break;
+                case Op::Jz: case Op::Jnz: case Op::ForNext: ok = reach(in.a, n) && reach(pc + 1, n); break;
+                default: ok = reach(pc + 1, n); break;
+            }
+            if (!ok) {
+                return fail(std::format("{} at pc {} in {}", in.op == Op::Ret ? "return with a catch open" : "unbalanced Try/EndTry",
+                                        pc, pe.name));
+            }
         }
         return {};
     }
@@ -442,6 +524,39 @@ std::vector<uint8_t> serialize(const Image& img) {
             w.str(n);
         }
     }
+    w.u32(static_cast<uint32_t>(img.types.size()));
+    for (const TypeNode& n : img.types) {
+        w.u8(static_cast<uint8_t>(n.kind));
+        w.u32(n.size);
+        w.str(n.sig);
+        w.u8(n.constants ? 1 : 0);
+        w.u8(n.scalar);
+        w.u8(n.hasRange ? 1 : 0);
+        w.u64(static_cast<uint64_t>(n.low));
+        w.u64(static_cast<uint64_t>(n.high));
+        w.str(n.typeName);
+        w.u32(static_cast<uint32_t>(n.enumValues.size()));
+        for (const auto& [v, name] : n.enumValues) {
+            w.u64(static_cast<uint64_t>(v));
+            w.str(name);
+        }
+        w.u32(static_cast<uint32_t>(n.dims.size()));
+        for (const st::ArrayDim& d : n.dims) {
+            w.u64(static_cast<uint64_t>(d.low));
+            w.u64(static_cast<uint64_t>(d.high));
+        }
+        w.u32(n.element);
+        w.u32(n.stride);
+        w.u32(static_cast<uint32_t>(n.members.size()));
+        for (const TypeNode::Member& m : n.members) {
+            w.str(m.name);
+            w.u32(m.node);
+            w.u32(m.offset);
+            w.u8(m.flags);
+        }
+        w.str(n.block);
+    }
+    w.u32(img.root);
     w.u32(crc32(w.out.data(), w.out.size()));
     return w.out;
 }
@@ -546,6 +661,51 @@ std::expected<Image, std::string> deserialize(std::string_view bytes) {
         }
         img.enums.push_back(std::move(e));
     }
+    uint32_t nt = r.u32();
+    if (!r.ok || nt > 1000000) return std::unexpected("bad image");
+    for (uint32_t i = 0; i < nt && r.ok; i++) {
+        TypeNode n;
+        uint8_t kind = r.u8();
+        if (kind > static_cast<uint8_t>(TypeNode::Kind::Block)) return std::unexpected("bad image");
+        n.kind = static_cast<TypeNode::Kind>(kind);
+        n.size = r.u32();
+        n.sig = r.str();
+        n.constants = r.u8() != 0;
+        n.scalar = r.u8();
+        n.hasRange = r.u8() != 0;
+        n.low = static_cast<int64_t>(r.u64());
+        n.high = static_cast<int64_t>(r.u64());
+        n.typeName = r.str();
+        uint32_t ne2 = r.u32();
+        if (ne2 > 100000) return std::unexpected("bad image");
+        for (uint32_t k = 0; k < ne2 && r.ok; k++) {
+            int64_t v = static_cast<int64_t>(r.u64());
+            n.enumValues.push_back({v, r.str()});
+        }
+        uint32_t nd = r.u32();
+        if (nd > 8) return std::unexpected("bad image");
+        for (uint32_t k = 0; k < nd && r.ok; k++) {
+            st::ArrayDim d;
+            d.low = static_cast<int64_t>(r.u64());
+            d.high = static_cast<int64_t>(r.u64());
+            n.dims.push_back(d);
+        }
+        n.element = r.u32();
+        n.stride = r.u32();
+        uint32_t nm = r.u32();
+        if (nm > 1000000) return std::unexpected("bad image");
+        for (uint32_t k = 0; k < nm && r.ok; k++) {
+            TypeNode::Member m;
+            m.name = r.str();
+            m.node = r.u32();
+            m.offset = r.u32();
+            m.flags = r.u8();
+            n.members.push_back(std::move(m));
+        }
+        n.block = r.str();
+        img.types.push_back(std::move(n));
+    }
+    img.root = r.u32();
     if (!r.ok) return std::unexpected("image is truncated");
     if (auto v = verify(img); !v) return std::unexpected(v.error());
     return img;

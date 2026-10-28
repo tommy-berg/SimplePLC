@@ -26,7 +26,8 @@ std::expected<void, std::string> makeThreadRealtime([[maybe_unused]] int priorit
 #elif defined(__APPLE__)
     mach_timebase_info_data_t tb{};
     mach_timebase_info(&tb);
-    auto abs = [&](uint64_t ns) { return static_cast<uint32_t>(ns * tb.denom / tb.numer); };
+    // Ticks of the absolute clock, saturated: the policy's fields are 32 bits (4.29 s with 1 ns ticks on Intel)
+    auto abs = [&](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns * tb.denom / tb.numer, UINT32_MAX)); };
     uint64_t period = static_cast<uint64_t>(std::max(periodMs, 1)) * 1'000'000;
     thread_time_constraint_policy_data_t pol{};
     pol.period = abs(period);

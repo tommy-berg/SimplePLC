@@ -52,6 +52,8 @@ constexpr int kMethodNotFound = -32601;
 constexpr int kInvalidParams = -32602;
 constexpr int kInternalError = -32603;
 constexpr int kResourceNotFound = -32002;
+/// JSON-RPC's range for errors a server defines: a request of a batch that was not run (the batch's answers are full).
+constexpr int kBatchLimit = -32000;
 
 /// A tool's arguments: every property is described, and no other is accepted (a misspelt one is
 /// refused, never ignored).
@@ -807,8 +809,8 @@ McpServer::McpServer(ApiService& api, Fleet* fleet) : api_(api), fleet_(fleet) {
                      {"token", str("An admin token of the device, instead of a code")}},
                     {"url"}),
              false, false,
-             [this](const json& a, const Principal&) {
-                 auto added = fleet_->addDevice(a);
+             [this](const json& a, const Principal& p) {
+                 auto added = fleet_->addDevice(a, authorOf(&p));
                  if (!added) throw ApiError(added.error().status, added.error().code, added.error().message);
                  return *added;
              }});
@@ -816,8 +818,8 @@ McpServer::McpServer(ApiService& api, Fleet* fleet) : api_(api), fleet_(fleet) {
              "Removes the device that runs PLC `plc` from the fleet, and revokes the fleet's token on it when it is reachable. "
              "Devices given on the fleet's command line cannot be removed here.",
              schema({{"plc", str("The PLC id of the device to remove")}}, {"plc"}), false, false,
-             [this](const json& a, const Principal&) {
-                 auto removed = fleet_->removeDevice(requireString(a, "plc"));
+             [this](const json& a, const Principal& p) {
+                 auto removed = fleet_->removeDevice(requireString(a, "plc"), authorOf(&p));
                  if (!removed) throw ApiError(removed.error().status, removed.error().code, removed.error().message);
                  return *removed;
              }});
@@ -840,7 +842,7 @@ McpServer::McpServer(ApiService& api, Fleet* fleet) : api_(api), fleet_(fleet) {
     writeTarget["values"] = array("Values to write (coils: true/false, holding registers: numbers)", {{"type", {"boolean", "number"}}});
     add({"modbus_write", "Modbus write (client)", "Writes coils or holding registers of any Modbus TCP device.",
          schema(writeTarget, {"port", "area", "address", "values"}), false, false,
-         [this](const json& a, const Principal&) { return api_.modbusWrite(a); }});
+         [this](const json& a, const Principal& p) { return api_.modbusWrite(a, &p); }});
 
     // What a host may run without asking: from one table, so no tool is left optimistic
     for (Tool& tool : tools_) {
@@ -852,6 +854,45 @@ McpServer::McpServer(ApiService& api, Fleet* fleet) : api_(api), fleet_(fleet) {
 
 bool McpServer::supportsProtocol(std::string_view version) {
     return std::find(std::begin(kProtocolVersions), std::end(kProtocolVersions), version) != std::end(kProtocolVersions);
+}
+
+bool McpServer::allowsBatches(std::string_view protocolVersion) {
+    return protocolVersion.empty() || protocolVersion < std::string_view("2025-06-18");  // dates: compared as text
+}
+
+McpServer::BatchAnswer McpServer::handleBatch(const json& batch, const Principal& principal, std::string_view protocolVersion) {
+    auto refuse = [](const std::string& message) {
+        return BatchAnswer{dumpJson({{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", kInvalidRequest}, {"message", message}}}}), true};
+    };
+    if (!allowsBatches(protocolVersion)) {
+        return refuse(std::format("Invalid Request: JSON-RPC batches are not part of MCP {} (they were removed in 2025-06-18); "
+                                  "send one message per request", protocolVersion));
+    }
+    if (batch.empty()) return refuse("Invalid Request: an empty batch");
+    if (batch.size() > kMaxBatch) {
+        return refuse(std::format("Invalid Request: a batch has at most {} messages, this one has {}; send them in several requests",
+                                  kMaxBatch, batch.size()));
+    }
+    // Built as text: the answers are counted as they come, and never held twice
+    std::string body = "[";
+    size_t answers = 0;
+    for (const json& m : batch) {
+        std::optional<json> r;
+        bool request = m.is_object() && m.contains("method");
+        if (body.size() < kMaxBatchAnswer || !request) {
+            r = handle(m, principal);  // past the limit only what is no request: its error answer runs nothing
+        } else if (m.contains("id")) {
+            // Not run: what one request may cost must not grow with the number of messages in it
+            r = json{{"jsonrpc", "2.0"}, {"id", m["id"].is_string() || m["id"].is_number() ? m["id"] : json(nullptr)},
+                     {"error", {{"code", kBatchLimit},
+                                {"message", std::format("not run: the answers of this batch reached {} KB; send this request again on its own",
+                                                        kMaxBatchAnswer / 1024)}}}};
+        }
+        if (!r) continue;
+        body += (answers++ ? "," : "") + dumpJson(*r);
+    }
+    if (answers == 0) return {};
+    return {body + "]", false};
 }
 
 std::string McpServer::supportedProtocols() {

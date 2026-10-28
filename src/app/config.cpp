@@ -484,10 +484,17 @@ std::vector<std::string> validatePlc(const PlcConfig& plc) {
     if (plc.imageSize < 1 || plc.imageSize > 65536) problems.push_back("image_size must be 1-65536");
     if (plc.tasks.empty()) problems.push_back("a PLC needs at least one task");
     if (plc.tasks.size() > 8) problems.push_back("a PLC can have at most 8 tasks");
-    std::set<std::string> taskNames;
+    std::set<std::string> taskNames;  // upper case: names in ST and in retentive memory ignore case
     for (const auto& task : plc.tasks) {
-        if (!isValidName(task.name)) problems.push_back(std::format("task name '{}' is invalid", task.name));
-        if (!taskNames.insert(task.name).second) problems.push_back(std::format("task name '{}' is used twice", task.name));
+        if (!isValidName(task.name)) {
+            problems.push_back(std::format("task name '{}' is invalid: use letters, digits and _, starting with a letter "
+                                           "or _, at most 64 characters", task.name));
+        }
+        std::string key = task.name;
+        std::transform(key.begin(), key.end(), key.begin(), [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; });
+        if (!taskNames.insert(key).second) {
+            problems.push_back(std::format("task name '{}' is used twice (names that differ only by case are the same)", task.name));
+        }
         if (!runtime::ProgramStore::isValidName(task.program)) {
             problems.push_back(std::format("task '{}': program name '{}' is invalid (letters, digits, _ and -)",
                                            task.name, task.program));
@@ -618,11 +625,19 @@ std::vector<std::string> validateLinks(const PlcConfig& plc) {
     return problems;
 }
 
+// The settings that do not depend on the PLC's: checked even when "plc" could not be read
+static void validateWebAndLog(const Config& config, std::vector<std::string>& problems) {
+    if (!isListenAddress(config.web.listen)) problems.push_back(std::format("web.listen '{}' {}", config.web.listen, kListenHelp));
+    if (!log::parseLevel(config.logLevel)) {
+        problems.push_back(std::format("log.level '{}' must be error, warn, info or debug", config.logLevel));
+    }
+}
+
 std::vector<std::string> validateConfig(const Config& config, int webPortInUse) {
     std::vector<std::string> problems;
     const PlcConfig& plc = config.plc;
     for (const auto& p : validatePlc(plc)) problems.push_back(std::format("plc: {}", p));
-    if (!isListenAddress(config.web.listen)) problems.push_back(std::format("web.listen '{}' {}", config.web.listen, kListenHelp));
+    validateWebAndLog(config, problems);
     // Modbus against OPC UA is validatePlc's (reported once); here each against the web panel: its configured
     // port, and the port it actually listens on (another one after a fallback, or given on the command line)
     for (const auto& [what, enabled, port] : {std::tuple{"Modbus", plc.modbus.enabled, plc.modbus.port},
@@ -633,9 +648,6 @@ std::vector<std::string> validateConfig(const Config& config, int webPortInUse) 
         } else if (port == webPortInUse) {
             problems.push_back(std::format("port {} is used by both the web panel (it listens there now) and {}", port, what));
         }
-    }
-    if (!log::parseLevel(config.logLevel)) {
-        problems.push_back(std::format("log.level '{}' must be error, warn, info or debug", config.logLevel));
     }
     return problems;
 }
@@ -663,6 +675,7 @@ std::expected<Config, std::vector<std::string>> configFromJson(const json& j) {
         lr.string("level", config.logLevel, 16);
         lr.refuseUnknown();
     }
+    bool plcRead = false;
     if (r.has("plcs")) {
         // SimplePLC 1.0 previews held several PLCs per process; now each process is one PLC
         problems.push_back("config.plcs: SimplePLC runs one PLC per process now; move one PLC to \"plc\" and its "
@@ -672,6 +685,7 @@ std::expected<Config, std::vector<std::string>> configFromJson(const json& j) {
         auto plc = plcFromJson(*p, "plc");
         if (plc) {
             config.plc = *plc;
+            plcRead = true;
         } else {
             problems.insert(problems.end(), plc.error().begin(), plc.error().end());
         }
@@ -679,9 +693,14 @@ std::expected<Config, std::vector<std::string>> configFromJson(const json& j) {
         problems.push_back("config: \"plc\" is missing");
     }
     r.refuseUnknown();
-    // Check what could be parsed too, so one run reports every problem
-    auto invalid = validateConfig(config);
-    problems.insert(problems.end(), invalid.begin(), invalid.end());
+    // Check what could be read too, so one run reports every problem; a PLC that could not be read is not
+    // checked (its defaults would be: "PLC id '' is invalid" for a PLC whose id is fine)
+    if (plcRead) {
+        auto invalid = validateConfig(config);
+        problems.insert(problems.end(), invalid.begin(), invalid.end());
+    } else {
+        validateWebAndLog(config, problems);
+    }
     if (!problems.empty()) return std::unexpected(problems);
     return config;
 }

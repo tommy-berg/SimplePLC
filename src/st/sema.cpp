@@ -143,6 +143,7 @@ public:
         if (d_.full()) return false;
         collect();
         if (d_.full()) return false;
+        collectGlobalConstants();
         resolveAllTypes();
         declareGlobalConstants();
         for (PouInfo& pou : p_.pous) declare(pou, pou.ast->loc);
@@ -246,7 +247,8 @@ private:
         auto it = typeDecls_.find(upper);
         if (it == typeDecls_.end()) return nullptr;
         if (inProgress_.count(upper)) {
-            d_.error("E_RECURSION", use, std::format("type '{}' contains itself", it->second->spelled));
+            d_.error("E_RECURSION", use, std::format("type '{}' is defined through itself", it->second->spelled),
+                     "a type cannot be part of its own definition, directly or through other types");
             return nullptr;
         }
         inProgress_.insert(upper);
@@ -254,9 +256,18 @@ private:
         const Type* t = buildType(*td.spec, nullptr, td.spelled, true);
         inProgress_.erase(upper);
         if (!t) t = p_.types.elementary(TypeKind::Int);  // keep going after an error
-        // A named enum/struct/subrange/array declared here takes the declared name; an alias shares the target
+        // A named enum/struct/subrange/array declared here takes the declared name; an alias of one shares
+        // it, and an alias of an elementary type, a subrange or a STRING is a type of its own named as
+        // declared (messages and the variable table say R10b, not its target) that behaves as its target
         if (td.spec->kind != TypeSpecKind::Named && td.spec->kind != TypeSpecKind::String) {
             const_cast<Type*>(t)->name = td.spelled;
+        } else if (!td.init && t->kind != TypeKind::FunctionBlock &&
+                   (isElementary(baseOf(t)->kind) || baseOf(t)->kind == TypeKind::String)) {
+            Type* alias = p_.types.newType();
+            *alias = *t;
+            alias->name = td.spelled;
+            alias->rangeBase = baseOf(t);
+            t = alias;
         }
         if (td.init) {
             if (td.spec->kind == TypeSpecKind::Named || td.spec->kind == TypeSpecKind::String) {
@@ -275,6 +286,9 @@ private:
             }
             if (t->kind != TypeKind::FunctionBlock) {
                 const_cast<Type*>(t)->defaultInit = td.init.get();
+                // The type is complete: its default may name it (TYPE E : (P, Q) := E#Q), and so may
+                // the types that default refers to
+                p_.typeByName[upper] = t;
                 Ctx ctx;
                 ctx.initializer = true;
                 checkInitializer(*td.init, t, ctx);
@@ -291,6 +305,7 @@ private:
                 if (spec.upper == "?") return nullptr;
                 if (const Type* t = p_.types.elementaryByName(spec.upper)) return t;
                 if (const Type* t = resolveUserType(spec.upper, spec.loc)) return t;
+                if (typeDecls_.count(spec.upper)) return nullptr;  // declared; the error is reported
                 if (PouInfo* fb = p_.findPou(spec.upper)) {
                     if (fb->kind == PouKind::FunctionBlock) return declare(*fb, spec.loc) ? fb->instanceType : nullptr;
                     d_.error("E_TYPE", spec.loc,
@@ -401,9 +416,9 @@ private:
                                  "choose another name");
                         continue;
                     }
-                    if (p_.findPou(v.upper) || typeDecls_.count(v.upper) || globals_.find(v.upper)) {
+                    if (p_.findPou(v.upper) || typeDecls_.count(v.upper)) {  // a global constant of the name is reported there
                         d_.error("E_DUPLICATE", v.loc,
-                                 std::format("'{}' is already the name of a type, function, block or global constant", v.spelled),
+                                 std::format("'{}' is already the name of a type, function or block", v.spelled),
                                  "choose another name, so the two cannot be confused");
                         continue;
                     }
@@ -750,53 +765,95 @@ private:
         return nullptr;
     }
 
-    /// VAR_GLOBAL CONSTANT blocks of all files: compile-time constants visible in every POU.
-    void declareGlobalConstants() {
+    /// VAR_GLOBAL CONSTANT blocks of all files: compile-time constants visible in every POU. Their
+    /// names are known before any type is resolved, so a TYPE may use them (ARRAY[1..N]); each is
+    /// declared when first needed or, at the latest, here.
+    void collectGlobalConstants() {
         globals_.upper = "GLOBAL";
         globals_.spelled = "VAR_GLOBAL CONSTANT";
         for (File& f : p_.files) {
             for (VarSection& sec : f.constants) {
                 for (VarDecl& decl : sec.decls) {
-                    const Type* t = decl.type ? buildType(*decl.type, &globals_, decl.names.front().spelled) : nullptr;
-                    if (!t) continue;
-                    if (!isElementary(baseOf(t)->kind) && baseOf(t)->kind != TypeKind::String &&
-                        baseOf(t)->kind != TypeKind::Enum) {
-                        d_.error("E_NOT_SUPPORTED", decl.type->loc,
-                                 std::format("a global constant of type {}: only elementary types, STRING and enumerations", t->name));
-                        continue;
-                    }
-                    for (DeclName& n : decl.names) {
-                        // Enumeration values too: the bare name would otherwise mean either (whichever is declared first)
-                        if (reserved(n.upper) || p_.findPou(n.upper) || p_.typeByName.count(n.upper) || globals_.find(n.upper) ||
-                            enumWithValue(n.upper)) {
-                            d_.error("E_DUPLICATE", n.loc, std::format("'{}' is already the name of something else", n.spelled));
-                            continue;
-                        }
-                        Symbol& s = globals_.symbols.emplace_back();
-                        s.upper = n.upper;
-                        s.spelled = n.spelled;
-                        s.loc = n.loc;
-                        s.constant = true;
-                        s.type = t;
-                        s.init = decl.init.get();
-                        globals_.byName[s.upper] = &s;
-                        if (s.init) {
-                            Ctx ctx;
-                            ctx.pou = &globals_;
-                            ctx.initializer = true;
-                            checkInitializer(*s.init, t, ctx);
-                            if (s.init->kind == Initializer::Kind::Expr && s.init->expr &&
-                                evaluateConstant(*s.init->expr, s.constValue)) {
-                                s.hasConstValue = true;
-                            }
-                        } else {
-                            s.hasConstValue = true;
-                            s.constValue = defaultValue(t);
-                        }
-                    }
+                    for (const DeclName& n : decl.names) globalDecls_.emplace(n.upper, &decl);
                 }
             }
         }
+    }
+
+    void declareGlobalConstants() {
+        for (File& f : p_.files) {
+            for (VarSection& sec : f.constants) {
+                for (VarDecl& decl : sec.decls) declareGlobal(decl);
+            }
+        }
+    }
+
+    /// Some TYPE declares an enumeration value named `upper`.
+    bool enumDeclares(const std::string& upper) const {
+        for (const auto& [name, td] : typeDecls_) {
+            if (!td->spec || td->spec->kind != TypeSpecKind::Enum) continue;
+            for (const EnumValue& v : td->spec->values) {
+                if (v.upper == upper) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Declares the global constant named `upper` if it is one and is not declared yet.
+    void declareGlobalNamed(const std::string& upper) {
+        auto it = globalDecls_.find(upper);
+        if (it != globalDecls_.end() && !globalsInProgress_.count(it->second)) declareGlobal(*it->second);
+    }
+
+    void declareGlobal(VarDecl& decl) {
+        if (!globalsDone_.insert(&decl).second) return;
+        globalsInProgress_.insert(&decl);
+        const Type* t = decl.type ? buildType(*decl.type, &globals_, decl.names.front().spelled) : nullptr;
+        if (t && !isElementary(baseOf(t)->kind) && baseOf(t)->kind != TypeKind::String && baseOf(t)->kind != TypeKind::Enum) {
+            d_.error("E_NOT_SUPPORTED", decl.type->loc,
+                     std::format("a global constant of type {}: only elementary types, STRING and enumerations", t->name));
+            t = nullptr;
+        }
+        for (DeclName& n : decl.names) {
+            if (!t) {
+                globalsFailed_.insert(n.upper);  // reported; its uses stay quiet
+                continue;
+            }
+            // Enumeration values from the declarations, not the resolved types: the constant may be
+            // needed (in a TYPE) before every enumeration is resolved. The bare name stays the value
+            const char* other = reserved(n.upper) ? "the name of a standard type or function"
+                                : p_.findPou(n.upper) ? "the name of a function or block"
+                                : typeDecls_.count(n.upper) ? "the name of a type"
+                                : globals_.find(n.upper) ? "a global constant"
+                                : enumDeclares(n.upper) ? "a value of an enumeration" : nullptr;
+            if (other) {
+                d_.error("E_DUPLICATE", n.loc, std::format("'{}' is already {}", n.spelled, other),
+                         "choose another name, so the two cannot be confused");
+                continue;
+            }
+            Symbol& s = globals_.symbols.emplace_back();
+            s.upper = n.upper;
+            s.spelled = n.spelled;
+            s.loc = n.loc;
+            s.constant = true;
+            s.type = t;
+            s.init = decl.init.get();
+            s.decl = &decl;
+            globals_.byName[s.upper] = &s;
+            if (s.init) {
+                Ctx ctx;
+                ctx.pou = &globals_;
+                ctx.initializer = true;
+                checkInitializer(*s.init, t, ctx);
+                if (s.init->kind == Initializer::Kind::Expr && s.init->expr && evaluateConstant(*s.init->expr, s.constValue)) {
+                    s.hasConstValue = true;
+                }
+            } else {
+                s.hasConstValue = true;
+                s.constValue = defaultValue(t);
+            }
+        }
+        globalsInProgress_.erase(&decl);
     }
 
     Value defaultValue(const Type* t) const {
@@ -1304,6 +1361,21 @@ private:
         g.control = ctl;
         collectNames(f.end.get(), g.bounds);
         collectNames(f.step.get(), g.bounds);
+        if (ctl) {
+            // FOR i := 0 TO i + 3: whether the end sees i before or after the start is assigned to it
+            // differs between vendors, so it is refused
+            for (ExprPtr* e : {&f.end, &f.step}) {
+                std::set<Symbol*> names;
+                collectNames(e->get(), names);
+                if (*e && names.count(ctl)) {
+                    d_.error("E_FOR_VAR", (*e)->loc,
+                             std::format("the FOR loop's {} reads its control variable '{}'", e == &f.end ? "end" : "step",
+                                         ctl->spelled),
+                             std::format("compute it into another variable before the loop and use that as the {}",
+                                         e == &f.end ? "end" : "step"));
+                }
+            }
+        }
         ctx.fors.push_back(std::move(g));
         ctx.loopDepth++;
         checkStmts(f.body, ctx);
@@ -1438,18 +1510,21 @@ private:
                 uint64_t total = 1;
                 for (const ArrayDim& d : b->dims) total *= d.count();
                 uint64_t given = 0;
+                bool tooMany = false;  // counted without wrapping: 18446744073709551615(2) is too many
                 for (ArrayInitElement& el : init.elements) {
                     uint64_t n = 1;
                     if (el.count) {
                         const auto& lit = el.count->as<IntLit>();
                         n = lit.value;
                     }
-                    given += n;
+                    if (n > total - given) tooMany = true;
+                    else given += n;
                     if (el.value) checkInitializer(*el.value, b->element, ctx);
                 }
-                if (given > total) {
+                if (tooMany) {
                     d_.error("E_INDEX", init.loc,
-                             std::format("{} initial values for an array of {} elements", given, total));
+                             std::format("more than {} initial values for an array of {} elements", total, total),
+                             "give at most one value per element; n(v) repeats v n times");
                 }
                 return;
             }
@@ -1590,13 +1665,9 @@ private:
                                  isInteger(k) ? std::format("convert it explicitly, e.g. LREAL_TO_{}(…)", w->name) : "");
                         return false;
                     }
-                    double r = x->as<RealLit>().value;
-                    if (neg) r = -r;
-                    if (k == TypeKind::Real && std::fabs(r) > 3.4028234663852886e38) {
-                        d_.error("E_LITERAL_RANGE", x->loc, std::format("{} is outside the range of REAL", r));
-                        return false;
-                    }
-                    out = Value::ofReal(k, r);
+                    double r = 0;
+                    if (!realLiteral(x->as<RealLit>(), k, r)) return false;
+                    out = Value::ofReal(k, neg ? -r : r);
                     return true;
                 }
                 uint64_t m = x->as<IntLit>().value;
@@ -1631,11 +1702,8 @@ private:
                              isInteger(k) ? std::format("convert it explicitly, e.g. LREAL_TO_{}(…)", w->name) : "");
                     return false;
                 }
-                double r = e.as<RealLit>().value;
-                if (k == TypeKind::Real && std::fabs(r) > 3.4028234663852886e38) {
-                    d_.error("E_LITERAL_RANGE", e.loc, std::format("{} is outside the range of REAL", r));
-                    return false;
-                }
+                double r = 0;
+                if (!realLiteral(e.as<RealLit>(), k, r)) return false;
                 out = Value::ofReal(k, r);
                 return true;
             }
@@ -1689,10 +1757,43 @@ private:
         }
     }
 
-    static uint64_t biggestLiteral(const Expr& x) {
-        if (x.kind == ExprKind::IntLit) return x.as<IntLit>().value;
-        if (x.kind == ExprKind::Unary) return biggestLiteral(*x.as<Unary>().operand);
-        if (x.kind == ExprKind::Binary) return std::max(biggestLiteral(*x.as<Binary>().lhs), biggestLiteral(*x.as<Binary>().rhs));
+    /// A real literal's value as `k`: a REAL is rounded once from the digits as written (through LREAL
+    /// it could round twice), and is refused only when it rounds to infinity.
+    bool realLiteral(const RealLit& lit, TypeKind k, double& out) {
+        if (k != TypeKind::Real) {
+            // Read by the lexer, rounded once; too small is 0.0 (IEC 60559), too large infinity
+            if (!std::isfinite(lit.value)) {
+                d_.error("E_LITERAL_RANGE", lit.loc, std::format("{} is outside the range of LREAL", lit.text),
+                         "LREAL holds up to about 1.7976931348623157E308");
+                return false;
+            }
+            out = lit.value;
+            return true;
+        }
+        float f = static_cast<float>(lit.value);
+        bool ok = lit.text.empty() ? std::isfinite(f) : vm::decimalToReal(lit.text, f);
+        if (!ok) {
+            d_.error("E_LITERAL_RANGE", lit.loc, std::format("{} is outside the range of REAL", lit.text.empty() ? std::format("{}", lit.value) : lit.text),
+                     "REAL holds up to about 3.4028235E38; use LREAL for larger values");
+            return false;
+        }
+        out = static_cast<double>(f);
+        return true;
+    }
+
+    /// The smallest of DINT (0), LINT (1) and ULINT (2) that holds every integer literal in `x`; a
+    /// negated literal may be one larger than the type's maximum (-2147483648 is a DINT, 2147483648 is not).
+    static int literalRank(const Expr& x, bool negated = false) {
+        if (x.kind == ExprKind::IntLit) {
+            uint64_t m = x.as<IntLit>().value;
+            uint64_t extra = negated ? 1 : 0;
+            return m <= 2147483647ULL + extra ? 0 : m <= 9223372036854775807ULL + extra ? 1 : 2;
+        }
+        if (x.kind == ExprKind::Unary) {
+            const auto& u = x.as<Unary>();
+            return literalRank(*u.operand, u.op == UnaryOp::Neg && u.operand->kind == ExprKind::IntLit);
+        }
+        if (x.kind == ExprKind::Binary) return std::max(literalRank(*x.as<Binary>().lhs), literalRank(*x.as<Binary>().rhs));
         return 0;
     }
 
@@ -1700,9 +1801,8 @@ private:
     /// DINT, or LINT/ULINT when a literal needs it. Two expressions get one type for both.
     const Type* literalDefault(const Expr& a, const Expr& b) const {
         if (hasRealLiteral(a) || hasRealLiteral(b)) return p_.types.elementary(TypeKind::LReal);
-        uint64_t m = std::max(biggestLiteral(a), biggestLiteral(b));
-        return p_.types.elementary(m <= 2147483648ULL ? TypeKind::DInt
-                                   : m <= 9223372036854775808ULL ? TypeKind::LInt : TypeKind::ULInt);
+        int rank = std::max(literalRank(a), literalRank(b));
+        return p_.types.elementary(rank == 0 ? TypeKind::DInt : rank == 1 ? TypeKind::LInt : TypeKind::ULInt);
     }
 
     /// Types an untyped constant of literals by its context.
@@ -1949,8 +2049,8 @@ private:
         if (isElementary(bf->kind) && isElementary(bt->kind)) {
             if (implicitlyConvertible(bt->kind, bf->kind)) {
                 d_.error("E_NARROWING", e->loc,
-                         std::format("cannot {} {} {} without a conversion: values may not fit",
-                                     verb, bf->name, verb == "assign" ? std::format("to {}", bt->name) : bt->name),
+                         std::format("cannot {} without a conversion: {} values may not fit {}", narrowingPhrase(verb, bf->name, bt->name),
+                                     bf->name, bt->name),
                          std::format("write {}_TO_{}(…)", bf->name, bt->name));
                 return false;
             }
@@ -1965,6 +2065,18 @@ private:
         return false;
     }
 
+    /// What a narrowing would do, for its message: "assign LINT to INT", "initialise TIME with LTIME",
+    /// "use LINT as a FOR bound of INT", "pass DINT as 'IN' (INT)".
+    static std::string narrowingPhrase(std::string_view verb, const std::string& from, const std::string& to) {
+        if (verb == "assign") return std::format("assign {} to {}", from, to);
+        if (verb == "initialise") return std::format("initialise {} with {}", to, from);
+        size_t space = verb.find(' ');
+        if (space == std::string_view::npos) return std::format("{} {} to {}", verb, from, to);
+        std::string_view head = verb.substr(0, space), tail = verb.substr(space + 1);
+        if (tail.ends_with(" of") || tail.ends_with(" for")) return std::format("{} {} {} {}", head, from, tail, to);
+        return std::format("{} {} {} ({})", head, from, tail, to);
+    }
+
     std::string describeExpr(const Expr& e) const {
         if (e.kind == ExprKind::Name) return std::format("'{}'", e.as<Name>().spelled);
         if (e.isConstant) return "the value";
@@ -1973,7 +2085,9 @@ private:
 
     /// `warn`: W_NARROW_ARITH when integer arithmetic is widened afterwards. Not for index, position
     /// and count arguments: an overflow there faults like the out-of-range value it would become.
-    void wrapConvert(ExprPtr& e, const Type* to, bool implicit, bool warn = true) {
+    /// `saturate`: a ULINT position, index or selector to LINT; 2^63 and more become the largest LINT,
+    /// so the range check that follows gives its own fault (F_INDEX, F_STRING_POSITION), not F_CONVERSION.
+    void wrapConvert(ExprPtr& e, const Type* to, bool implicit, bool warn = true, bool saturate = false) {
         SourceLoc loc = e->loc;
         if (implicit && warn && !e->isConstant && e->kind == ExprKind::Binary && isArithmetic(e->as<Binary>().op) &&
             e->type && isInteger(baseOf(e->type)->kind)) {
@@ -1985,6 +2099,7 @@ private:
         bool constant = e->isConstant;
         auto c = std::make_unique<ast::Convert>(loc, std::move(e), implicit);
         c->type = to;
+        c->saturate = saturate;
         e = std::move(c);
         if (constant) {
             Value v;
@@ -2082,9 +2197,11 @@ private:
                 e.constant.kind = bt->enumBase->kind;
                 return t;
             }
-            d_.error("E_LITERAL", lit.loc, std::format("{}# literals are only for enumerations and elementary types", t->name));
+            d_.error("E_LITERAL", lit.loc, std::format("{}# literals are only for enumerations and elementary types", t->name),
+                     isElementary(bt->kind) ? std::format("write {}#{}", elementaryName(bt->kind), body) : "");
             return nullptr;
         }
+        if (typeDecls_.count(p)) return nullptr;  // a declared type with an error, reported where it is declared
         if (p == "D" || p == "DATE" || p == "TOD" || p == "TIME_OF_DAY" || p == "DT" || p == "DATE_AND_TIME" ||
             p == "WSTRING" || p == "CHAR" || p == "WCHAR" || p == "LDATE" || p == "LTOD" || p == "LDT") {
             d_.error("E_NOT_SUPPORTED", lit.loc, std::format("{}# literals are not supported yet", p));
@@ -2120,6 +2237,11 @@ private:
     const Type* typeName(Name& n, const Type* expected, Ctx& ctx) {
         if (ctx.pou) {
             if (Symbol* s = ctx.pou->find(n.upper)) {
+                if (ctx.pou == &globals_ && s->decl && globalsInProgress_.count(s->decl)) {
+                    d_.error("E_TYPE", n.loc, std::format("the constant '{}' is defined through itself", n.spelled),
+                             "give one of the constants a value that does not depend on the other");
+                    return nullptr;
+                }
                 if (ctx.initializer && !(s->constant && s->hasConstValue)) {
                     if (s->constant && s->kind == SymKind::Var && isElementary(baseOf(s->type)->kind)) {
                         auto st = declStates_.find(ctx.pou);
@@ -2166,11 +2288,25 @@ private:
                 }
             }
         }
-        if (Symbol* g = globals_.find(n.upper); g && g->hasConstValue) {
-            n.symbol = g;
-            n.isConstant = true;
-            n.constant = g->constValue;
-            return g->type;
+        if (auto gd = globalDecls_.find(n.upper); gd != globalDecls_.end()) {
+            if (!globals_.find(n.upper)) {
+                if (globalsInProgress_.count(gd->second)) {
+                    d_.error("E_TYPE", n.loc, std::format("the constant '{}' is defined through itself", n.spelled),
+                             "give one of the constants a value that does not depend on the other");
+                    return nullptr;
+                }
+                declareGlobalNamed(n.upper);  // used before its declaration was reached (in a TYPE, another constant)
+            }
+            Symbol* g = globals_.find(n.upper);
+            if (g && !g->hasConstValue) return nullptr;  // its initial value has the error
+            if (!g && globalsFailed_.count(n.upper)) return nullptr;  // its declaration has the error
+            if (g) {
+                n.symbol = g;
+                n.isConstant = true;
+                n.constant = g->constValue;
+                return g->type;
+            }
+            // refused as a duplicate: the name means the other thing
         }
         // An enumeration value: unique among all enumerations, or the expected one
         const Type* found = nullptr;
@@ -2321,8 +2457,8 @@ private:
             }
             if (k != TypeKind::LInt) {
                 if (k == TypeKind::ULInt) {
-                    // ULINT indexes beyond LINT are out of any array's bounds anyway; checked at run time
-                    wrapConvert(e, p_.types.elementary(TypeKind::LInt), false);
+                    // ULINT indexes beyond LINT are out of any array's bounds anyway: F_INDEX
+                    wrapConvert(e, p_.types.elementary(TypeKind::LInt), false, false, true);
                 } else {
                     wrapConvert(e, p_.types.elementary(TypeKind::LInt), true, false);
                 }
@@ -2331,7 +2467,10 @@ private:
             if (evaluateConstant(*e, v)) {
                 int64_t idx = v.i;
                 if (idx < b->dims[i].low || idx > b->dims[i].high) {
-                    d_.error("E_INDEX", e->loc, std::format("index {} is outside {}..{}", idx, b->dims[i].low, b->dims[i].high));
+                    Value given = v;  // a ULINT index as written, not as the largest LINT it became
+                    if (e->kind == ExprKind::Convert) evaluateConstant(*e->as<ast::Convert>().operand, given);
+                    d_.error("E_INDEX", e->loc, std::format("index {} is outside {}..{}", isUnsigned(given.kind) ? std::to_string(given.u) : std::to_string(given.i),
+                                                            b->dims[i].low, b->dims[i].high));
                     return nullptr;
                 }
             }
@@ -2375,6 +2514,38 @@ private:
             if (implicitlyConvertible(y->kind, x->kind)) return x;
         }
         return nullptr;
+    }
+
+    /// How to give two elementary types without a common type one: both to the smallest type that holds
+    /// every value of each (INT and UINT: DINT; DINT and REAL: LREAL), else an explicit conversion that
+    /// can fault.
+    std::string commonTypeHint(const Type* a, const Type* b) const {
+        if (!isElementary(a->kind) || !isElementary(b->kind)) return {};
+        const Type* best = nullptr;
+        for (int k = static_cast<int>(TypeKind::Bool); k <= static_cast<int>(TypeKind::LTime); k++) {
+            const Type* c = p_.types.elementary(static_cast<TypeKind>(k));
+            if (!implicitlyConvertible(a->kind, c->kind) || !implicitlyConvertible(b->kind, c->kind)) continue;
+            if (!best || c->size < best->size) best = c;
+        }
+        if (best) {
+            std::string conv;
+            for (const Type* side : {a, b}) {
+                if (side->kind != best->kind) conv += std::format("{}{}_TO_{}(…)", conv.empty() ? "" : " and ", side->name, best->name);
+            }
+            return std::format("convert to {}, which holds every value of both: {}", best->name, conv);
+        }
+        if (isBitString(a->kind) != isBitString(b->kind) && (isInteger(a->kind) || isInteger(b->kind)) &&
+            (isBitString(a->kind) || isBitString(b->kind))) {
+            const Type* bits = isBitString(a->kind) ? a : b;
+            const Type* number = bits == a ? b : a;
+            return std::format("bit strings and integers are different types; convert the bit string, e.g. {}_TO_{}(…)",
+                               bits->name, number->name);
+        }
+        if (isInteger(a->kind) && isInteger(b->kind)) {
+            return std::format("convert one side explicitly, e.g. {}_TO_{}(…) (a value that does not fit stops the PLC with F_CONVERSION)",
+                               b->name, a->name);
+        }
+        return std::format("convert one side explicitly, e.g. {}_TO_{}(…)", b->name, a->name);
     }
 
     const Type* typeBinary(Binary& b, const Type* expected, Ctx& ctx) {
@@ -2507,10 +2678,8 @@ private:
 
         const Type* common = commonType(L, R);
         if (!common) {
-            std::string hint;
-            if (isElementary(L->kind) && isElementary(R->kind))
-                hint = std::format("convert one side explicitly, e.g. {}_TO_{}(…)", R->name, L->name);
-            d_.error("E_TYPE", b.loc, std::format("'{}' between {} and {}: the types have no common type", op, lt->name, rt->name), hint);
+            d_.error("E_TYPE", b.loc, std::format("'{}' between {} and {}: the types have no common type", op, lt->name, rt->name),
+                     commonTypeHint(L, R));
             return nullptr;
         }
         if (!sameType(L, common)) wrapConvert(b.lhs, common, true);
@@ -3106,7 +3275,10 @@ private:
                 d_.error("E_TYPE", x->loc, std::format("{} of {} must be an integer, not {}", what, spec.name, t->name));
                 return false;
             }
-            if (baseOf(t)->kind != TypeKind::LInt) wrapConvert(x, lint, baseOf(t)->kind != TypeKind::ULInt, false);
+            if (baseOf(t)->kind != TypeKind::LInt) {
+                bool ulint = baseOf(t)->kind == TypeKind::ULInt;
+                wrapConvert(x, lint, !ulint, false, ulint);
+            }
             return true;
         };
         auto string1 = [&](ExprPtr& x) -> const Type* {
@@ -3120,18 +3292,22 @@ private:
         };
         auto commonOf = [&](std::vector<ExprPtr*> xs, std::string_view kinds) -> const Type* {
             const Type* common = nullptr;
+            const Type* shown = nullptr;  // the common type as the inputs name it (an alias by its own name)
             for (ExprPtr* x : xs) {
                 if (isFlexible(**x)) continue;
                 const Type* t = typed(*x, nullptr);
                 if (!t) return nullptr;
                 if (!common) {
                     common = baseOf(t);
+                    shown = t;
                 } else {
                     const Type* n = commonType(common, t);
                     if (!n) {
-                        d_.error("E_TYPE", (*x)->loc, std::format("the inputs of {} have no common type ({} and {})", spec.name, common->name, t->name));
+                        d_.error("E_TYPE", (*x)->loc, std::format("the inputs of {} have no common type ({} and {})", spec.name, shown->name, t->name),
+                                 commonTypeHint(common, baseOf(t)));
                         return nullptr;
                     }
+                    if (n != common) shown = baseOf(t) == n ? t : n;
                     common = n;
                 }
             }
@@ -3362,6 +3538,9 @@ private:
     std::map<PouInfo*, DeclState> declStates_;
     std::map<std::pair<PouInfo*, PouInfo*>, SourceLoc> callLoc_;
     PouInfo globals_;  ///< VAR_GLOBAL CONSTANT
+    std::map<std::string, VarDecl*> globalDecls_;     ///< every global constant's declaration, by name
+    std::set<const VarDecl*> globalsDone_, globalsInProgress_;
+    std::set<std::string> globalsFailed_;  ///< global constants whose declaration has an error
 };
 
 }  // namespace

@@ -1,16 +1,27 @@
 #include "web/web_server.h"
 
+#include <algorithm>
 #include <charconv>
 #include <climits>
 #include <format>
+#include <limits>
+#include <list>
 #include <map>
+#include <mutex>
 #include <regex>
 
 #include <httplib.h>
 
+#include "app/device_info.h"
 #include "app/embedded.h"
 #include "app/log.h"
 #include "app/version.h"
+#include "net/socket.h"
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
 
 namespace simpleplc::web {
 namespace {
@@ -31,7 +42,27 @@ void sendJson(Response& res, int status, const json& body) {
 void sendError(Response& res, const ApiError& e) {
     json error = {{"code", e.code}, {"message", e.what()}};
     if (!e.details.is_null()) error["details"] = e.details;
+    if (e.retryAfterS > 0) res.set_header("Retry-After", std::to_string(e.retryAfterS));
     sendJson(res, e.status, {{"error", error}});
+}
+
+/// A 429 that says how long to wait, in the message and as Retry-After.
+ApiError tooManyAttempts(const std::string& message, int64_t waitS) {
+    ApiError e(429, "too_many_attempts", message);
+    e.retryAfterS = std::max<int64_t>(1, waitS);
+    return e;
+}
+
+/// The media type of a request's body: what Content-Type says before any parameter, in lower case (RFC 9110
+/// 8.3.1: type and subtype are case-insensitive), so Application/JSON is JSON.
+std::string mediaType(const Request& req) {
+    std::string type = req.get_header_value("Content-Type");
+    type = type.substr(0, type.find(';'));
+    size_t start = type.find_first_not_of(" \t");
+    size_t end = type.find_last_not_of(" \t");
+    type = start == std::string::npos ? std::string() : type.substr(start, end - start + 1);
+    for (char& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return type;
 }
 
 json body(const Request& req) {
@@ -47,16 +78,15 @@ json body(const Request& req) {
 std::string sourceFrom(const Request& req) {
     // A form (curl -d or -F) is not the program: its body is field=value pairs or MIME parts, and curl -d
     // also drops the line ends. Saving it would replace a working program with something else
-    std::string type = req.get_header_value("Content-Type");
+    std::string type = mediaType(req);
     for (const char* form : {"application/x-www-form-urlencoded", "multipart/"}) {
         if (type.starts_with(form)) {
             throw ApiError(415, "unsupported_media_type",
                            std::format("a program is sent as text/plain or as JSON {{\"source\": \"...\"}}, not as {} "
-                                       "(with curl: --data-binary @main.st -H 'Content-Type: text/plain')",
-                                       type.substr(0, type.find(';'))));
+                                       "(with curl: --data-binary @main.st -H 'Content-Type: text/plain')", type));
         }
     }
-    if (type.starts_with("application/json")) {
+    if (type == "application/json") {
         json j = body(req);
         if (!j.is_object() || !j.contains("source") || !j["source"].is_string()) {
             throw ApiError(400, "bad_request", "send the Structured Text as text/plain or as {\"source\": \"...\"}");
@@ -98,6 +128,19 @@ void setSessionCookie(Response& res, const std::string& session, bool clear = fa
 
 std::string param(const Request& req, const char* name, std::string fallback = {}) {
     return req.has_param(name) ? req.get_param_value(name) : fallback;
+}
+
+/// A sequence number from the query (log records count with 64 bits); 400 for anything but digits.
+uint64_t seqParam(const Request& req, const char* name) {
+    if (!req.has_param(name)) return 0;
+    std::string text = req.get_param_value(name);
+    uint64_t value = 0;
+    auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || ec != std::errc() || end != text.data() + text.size()) {
+        throw ApiError(400, "bad_request", std::format("query parameter '{}' must be a log record's sequence number: a whole number from 0 "
+                                                       "to {} (last_seq of an earlier answer); got '{}'", name, std::numeric_limits<uint64_t>::max(), text));
+    }
+    return value;
 }
 
 int intParam(const Request& req, const char* name, int fallback, int min = INT_MIN, int max = INT_MAX) {
@@ -177,7 +220,11 @@ bool wantsEventList(const Request& req) {
 
 /// A fleet operation's answer, or its failure as an API error.
 json fleetCall(std::expected<json, Fleet::Failure> result) {
-    if (!result) throw ApiError(result.error().status, result.error().code, result.error().message);
+    if (!result) {
+        ApiError error(result.error().status, result.error().code, result.error().message);
+        error.retryAfterS = result.error().status == 429 ? std::max<int64_t>(1, result.error().retryAfterS) : 0;
+        throw error;
+    }
     return *result;
 }
 
@@ -208,10 +255,588 @@ void nap(const std::atomic<bool>& stopping, int ms) {
 
 }  // namespace
 
+// ───────────────────────────── admitting connections ─────────────────────────────
+
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+/// Bytes of a waiting connection looked at for the end of its headers; a longer head goes to a worker, which
+/// refuses it (400: a header line of more than 8 KB) or reads it within the body's deadline.
+constexpr size_t kPeekBytes = 16 * 1024;
+/// A waiting connection that sent part of its headers is looked at again after this, not at every byte.
+constexpr auto kPeekInterval = std::chrono::milliseconds(50);
+
+/// A connection that is closed after an answer is kept this long to read what the client still sends: closing
+/// a socket with unread bytes makes the system reset it, and the client may lose the answer.
+constexpr auto kLinger = std::chrono::seconds(2);
+/// Connections being closed that way at once; more are closed at once.
+constexpr size_t kMaxLingering = 256;
+
+/// The answer to a connection that is refused before any worker reads it.
+std::string refusal(int status, const char* reason, const std::string& code, const std::string& message) {
+    std::string body = dumpJson({{"error", {{"code", code}, {"message", message}}}});
+    return std::format("HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n"
+                       "{}\r\n{}", status, reason, body.size(), status == 503 ? "Retry-After: 2\r\n" : "", body);
+}
+
+/// Reads what a socket holds now without waiting; false when the client closed it (or it broke).
+bool drainNow(socket_t sock) {
+    char buf[4096];
+    for (int i = 0; i < 64; i++) {  // at most 256 KB per call: the gate has other connections to look after
+        auto n = httplib::detail::read_socket(sock, buf, sizeof(buf), 0);
+        if (n == 0) return false;
+        if (n < 0) return net::isWouldBlock(net::lastError());
+    }
+    return true;
+}
+
+/// Whether a socket has bytes (or its end) to read now.
+bool readableNow(socket_t sock) {
+    net::PollFd fd{sock, POLLIN, 0};
+    return net::poll(&fd, 1, 0) > 0;
+}
+
+/// Whether `head` holds a request line and headers up to the empty line that ends them.
+bool headersComplete(std::string_view head) {
+    return head.find("\r\n\r\n") != std::string_view::npos || head.find("\n\n") != std::string_view::npos;
+}
+
+}  // namespace
+
+/**
+ * cpp-httplib's server with a gate in front of its workers. A worker used to wait for each connection's request
+ * (30 s per read, so a client sending a byte every few seconds held it for good, and an idle kept-alive one for
+ * 5 s): 70 slow clients took all 64 and the panel was gone. Here the accepting thread hands every connection to
+ * one gate thread, which waits (poll) until the request line and headers are complete, then gives it to a worker;
+ * after an answer, a kept-alive connection goes back to the gate. ConnectionLimits says how long and how many.
+ */
+class GuardedServer final : public httplib::Server {
+public:
+    explicit GuardedServer(const ConnectionLimits& limits);
+    ~GuardedServer() override;
+    GuardedServer(const GuardedServer&) = delete;
+    GuardedServer& operator=(const GuardedServer&) = delete;
+
+    /// A route's handler starts: the request is read. Its connection no longer counts against the limits of
+    /// connections still arriving, and has no deadline (a live stream lasts while someone watches).
+    static void handling();
+
+    /// The gate's end, when the server stops: the connections it holds are closed, reads in progress end, and
+    /// the workers are waited for.
+    void shutdownGate();
+
+private:
+    /// A connection the gate holds: waiting for its request, or complete and waiting for a worker.
+    struct Waiting {
+        socket_t sock;
+        std::string address;
+        int port = 0;
+        std::string localAddress;
+        int localPort = 0;
+        SteadyClock::time_point deadline;
+        SteadyClock::time_point nextPeek;
+        size_t seen = 0;     // bytes of its request seen so far
+        bool ready = false;  // the headers are complete
+        size_t served = 0;   // requests answered on it before
+        uint64_t id = 0;     // which one this is, while the gate polls without the lock
+    };
+    /// A connection being closed after its answer (see kLinger).
+    struct Lingering {
+        socket_t sock;
+        SteadyClock::time_point until;
+    };
+    /// A connection a worker serves.
+    struct Serving {
+        GuardedServer* server;
+        Waiting connection;
+        SteadyClock::time_point deadline;  // for its handler to start
+        bool handling = false;             // guarded by mutex_
+        bool ended = false;                // the watchdog shut it down
+    };
+
+    /// Called on the accepting thread for each new connection (the task queue runs it there at once).
+    bool process_and_close_socket(socket_t sock) override;
+    void startGate();
+    void gateLoop();
+    void serve(std::shared_ptr<Serving> serving);
+    /// Takes a waiting connection into the gate, or refuses it; caller holds mutex_. When a limit is reached, the
+    /// oldest waiting connection that has sent nothing makes room: idle sockets never keep anyone out.
+    void admitLocked(Waiting waiting, bool fresh);
+    /// Closes the oldest waiting connection of `address` (of any address when null) that has sent nothing: new and
+    /// idle, or kept alive between requests. False when there is none. Caller holds mutex_.
+    bool evictIdleLocked(const std::string* address);
+    /// Sends `answer` (if any), then closes the connection after reading what the client still sends (kLinger).
+    /// Caller holds mutex_.
+    void closeAfterLocked(socket_t sock, const std::string& answer);
+    void forgetLocked(const std::string& address, bool reading);
+    void wake();
+
+    class Queue final : public httplib::TaskQueue {
+    public:
+        explicit Queue(GuardedServer& owner) : owner_(owner) {}
+        // Admission only: the gate decides when a worker serves the connection
+        bool enqueue(std::function<void()> fn) override {
+            fn();
+            return true;
+        }
+        void shutdown() override { owner_.shutdownGate(); }
+
+    private:
+        GuardedServer& owner_;
+    };
+
+    const ConnectionLimits limits_;
+    std::mutex mutex_;
+    std::vector<Waiting> waiting_;
+    uint64_t nextId_ = 0;
+    std::vector<Lingering> lingering_;  // only the gate thread removes from it (it holds indexes while it polls)
+    std::list<std::shared_ptr<Serving>> serving_;
+    std::map<std::string, int> arriving_;  // per address: waiting, or serving before the handler
+    std::map<std::string, int> reading_;   // per address: serving before the handler
+    bool stopping_ = false;
+    std::thread gate_;
+    std::unique_ptr<httplib::ThreadPool> pool_;
+#ifndef _WIN32
+    int wakeRead_ = -1;
+    int wakeWrite_ = -1;
+#endif
+
+    static thread_local Serving* current_;
+};
+
+thread_local GuardedServer::Serving* GuardedServer::current_ = nullptr;
+
+GuardedServer::GuardedServer(const ConnectionLimits& limits) : limits_(limits) {
+    new_task_queue = [this] {
+        startGate();
+        return new Queue(*this);
+    };
+}
+
+GuardedServer::~GuardedServer() { shutdownGate(); }
+
+void GuardedServer::startGate() {
+    std::lock_guard lock(mutex_);
+    if (gate_.joinable()) return;
+#ifndef _WIN32
+    int fds[2];
+    if (::pipe(fds) == 0) {
+        wakeRead_ = fds[0];
+        wakeWrite_ = fds[1];
+        net::setNonBlocking(wakeRead_);
+        net::setNonBlocking(wakeWrite_);
+    }
+#endif
+    pool_ = std::make_unique<httplib::ThreadPool>(std::min<size_t>(8, static_cast<size_t>(limits_.workers)),
+                                                  static_cast<size_t>(limits_.workers));
+    gate_ = std::thread([this] { gateLoop(); });
+}
+
+void GuardedServer::wake() {
+#ifndef _WIN32
+    if (wakeWrite_ >= 0) {
+        char c = 0;
+        (void)!::write(wakeWrite_, &c, 1);  // a full pipe wakes the gate already
+    }
+#endif
+}
+
+void GuardedServer::shutdownGate() {
+    {
+        std::lock_guard lock(mutex_);
+        if (!gate_.joinable() && !pool_) return;
+        stopping_ = true;
+        for (const Waiting& w : waiting_) httplib::detail::close_socket(w.sock);
+        waiting_.clear();
+        for (const Lingering& l : lingering_) httplib::detail::close_socket(l.sock);
+        lingering_.clear();
+        // Reads that wait for a body end now; handlers end by themselves (live streams see the server stop)
+        for (const auto& s : serving_) {
+            if (!s->handling) httplib::detail::shutdown_socket(s->connection.sock);
+        }
+    }
+    wake();
+    if (gate_.joinable()) gate_.join();
+    if (pool_) pool_->shutdown();
+    std::lock_guard lock(mutex_);
+    pool_.reset();
+#ifndef _WIN32
+    if (wakeRead_ >= 0) ::close(wakeRead_);
+    if (wakeWrite_ >= 0) ::close(wakeWrite_);
+    wakeRead_ = wakeWrite_ = -1;
+#endif
+}
+
+bool GuardedServer::process_and_close_socket(socket_t sock) {
+    Waiting w{sock, {}, 0, {}, 0, {}, {}, 0, false, 0, 0};
+    httplib::detail::get_remote_ip_and_port(sock, w.address, w.port);
+    httplib::detail::get_local_ip_and_port(sock, w.localAddress, w.localPort);
+    {
+        std::lock_guard lock(mutex_);
+        admitLocked(std::move(w), true);
+    }
+    wake();
+    return true;
+}
+
+void GuardedServer::admitLocked(Waiting w, bool fresh) {
+    if (stopping_) {
+        httplib::detail::close_socket(w.sock);
+        return;
+    }
+    // Full: an idle connection (of this address, or of anyone for the overall limit) gives up its place first
+    bool address = arriving_[w.address] >= limits_.perAddress && !evictIdleLocked(&w.address);
+    bool overall = !address && static_cast<int>(waiting_.size()) >= limits_.waiting && !evictIdleLocked(nullptr);
+    if (address || overall) {
+        if (arriving_[w.address] == 0) arriving_.erase(w.address);
+        // A kept-alive connection gets no answer: its client opens a new one when it needs it
+        closeAfterLocked(w.sock, !fresh ? std::string()
+                                        : refusal(503, "Service Unavailable", "busy",
+                                                  address ? std::format("too many connections from this address are still sending their "
+                                                                        "requests ({} at a time); try again in a moment", limits_.perAddress)
+                                                          : std::string("too many connections are sending their requests; try again in a moment")));
+        return;
+    }
+    arriving_[w.address]++;
+    w.id = ++nextId_;
+    auto now = SteadyClock::now();
+    w.deadline = now + limits_.headers;
+    w.nextPeek = now;
+    w.seen = 0;
+    w.ready = false;
+    waiting_.push_back(std::move(w));
+}
+
+bool GuardedServer::evictIdleLocked(const std::string* address) {
+    int looked = 0;
+    // Waiting since: its deadline is its arrival (or its last answer) plus the time for the headers
+    auto idleBefore = SteadyClock::now() + limits_.headers - limits_.idleGrace;
+    for (auto it = waiting_.begin(); it != waiting_.end() && looked < 32; ++it) {  // oldest first
+        if (it->ready || it->seen > 0 || it->deadline > idleBefore || (address && it->address != *address)) continue;
+        looked++;
+        if (readableNow(it->sock)) continue;  // its request (or its end) has come meanwhile: the gate looks at it
+        httplib::detail::close_socket(it->sock);
+        forgetLocked(it->address, false);
+        waiting_.erase(it);
+        return true;
+    }
+    return false;
+}
+
+void GuardedServer::closeAfterLocked(socket_t sock, const std::string& answer) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    net::setNonBlocking(sock);
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    // A connection's send buffer holds far more than this short answer: the send does not wait
+    if (!answer.empty()) (void)httplib::detail::send_socket(sock, answer.data(), answer.size(), flags);
+#ifdef _WIN32
+    ::shutdown(sock, SD_SEND);
+#else
+    ::shutdown(sock, SHUT_WR);
+#endif
+    // What the client sent is read, not left behind: a socket closed with unread bytes is reset, not ended
+    if (!drainNow(sock) || stopping_ || lingering_.size() >= kMaxLingering) {
+        httplib::detail::close_socket(sock);
+        return;
+    }
+    lingering_.push_back({sock, SteadyClock::now() + kLinger});
+}
+
+void GuardedServer::forgetLocked(const std::string& address, bool reading) {
+    for (auto* counts : {&arriving_, reading ? &reading_ : nullptr}) {
+        if (!counts) continue;
+        auto it = counts->find(address);
+        if (it != counts->end() && --it->second <= 0) counts->erase(it);
+    }
+}
+
+void GuardedServer::gateLoop() {
+    std::vector<char> head(kPeekBytes);
+    std::vector<net::PollFd> fds;
+    std::vector<uint64_t> polled;  // the id of the waiting connection of fds[i + 1]; then the lingering ones, in order
+    std::unique_lock lock(mutex_);
+    while (!stopping_) {
+        auto now = SteadyClock::now();
+        fds.clear();
+        polled.clear();
+#ifndef _WIN32
+        fds.push_back({wakeRead_, POLLIN, 0});
+#else
+        fds.push_back({INVALID_SOCKET, 0, 0});
+#endif
+        auto next = now + std::chrono::milliseconds(250);
+        for (const Waiting& w : waiting_) {
+            next = std::min(next, w.deadline);
+            if (w.ready) continue;
+            if (w.nextPeek > now) {
+                next = std::min(next, w.nextPeek);
+                continue;
+            }
+#ifdef POLLRDHUP
+            // Linux tells when the client has stopped sending, also with its bytes still unread
+            fds.push_back({w.sock, POLLIN | POLLRDHUP, 0});
+#else
+            fds.push_back({w.sock, POLLIN, 0});
+#endif
+            polled.push_back(w.id);
+        }
+        // Only this thread removes lingering connections, so their indexes hold while it polls without the lock
+        size_t lingeringPolled = lingering_.size();
+        for (size_t i = 0; i < lingeringPolled; i++) {
+            fds.push_back({lingering_[i].sock, POLLIN, 0});
+            next = std::min(next, lingering_[i].until);
+        }
+        for (const auto& s : serving_) {
+            if (!s->handling && !s->ended) next = std::min(next, s->deadline);
+        }
+        int timeout = static_cast<int>(std::clamp<int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(next - now).count() + 1, 0, 250));
+#ifdef _WIN32
+        timeout = std::min(timeout, 10);  // no wake-up pipe there: look again soon
+#endif
+        lock.unlock();
+#ifdef _WIN32
+        int ready = 0;
+        if (fds.size() > 1) ready = net::poll(fds.data() + 1, fds.size() - 1, timeout);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+#else
+        int ready = net::poll(fds.data(), fds.size(), timeout);
+#endif
+        lock.lock();
+        if (stopping_) break;
+#ifndef _WIN32
+        if (fds[0].revents) {
+            char drain[64];
+            while (::read(wakeRead_, drain, sizeof(drain)) > 0) {}
+        }
+#endif
+        now = SteadyClock::now();
+        // What the waiting connections sent. Others may have closed some meanwhile (to make room): found by id
+        size_t firstLingering = 1 + polled.size();
+        if (ready > 0) {
+            for (size_t k = 1; k < firstLingering; k++) {
+                if (!fds[k].revents) continue;
+                auto found = std::find_if(waiting_.begin(), waiting_.end(), [&](const Waiting& w) { return w.id == polled[k - 1]; });
+                if (found == waiting_.end()) continue;
+                Waiting& w = *found;
+                int flags = MSG_PEEK;
+#ifdef MSG_DONTWAIT
+                flags |= MSG_DONTWAIT;
+#endif
+                auto n = httplib::detail::read_socket(w.sock, head.data(), head.size(), flags);
+                if (n < 0 && net::isWouldBlock(net::lastError())) {
+                    w.nextPeek = now + kPeekInterval;
+                    continue;
+                }
+                if (n <= 0) {
+                    w.deadline = now;  // closed by the client (or broken): swept below without an answer
+                    w.seen = 0;
+                    continue;
+                }
+                w.seen = static_cast<size_t>(n);
+                if (w.seen >= head.size() || headersComplete(std::string_view(head.data(), w.seen))) {
+                    w.ready = true;
+                } else {
+                    w.nextPeek = now + kPeekInterval;
+#ifdef POLLRDHUP
+                    if (fds[k].revents & POLLRDHUP) w.deadline = now;  // the rest of its headers can never come
+#endif
+                }
+            }
+        }
+        // Connections closed after their answer: read what comes, close them at their end or after kLinger
+        std::vector<bool> ended(lingeringPolled, false);
+        for (size_t i = 0; i < lingeringPolled; i++) {
+            const net::PollFd& fd = fds[firstLingering + i];
+            ended[i] = lingering_[i].until <= now || (fd.revents && !drainNow(lingering_[i].sock));
+        }
+        for (size_t i = lingeringPolled; i-- > 0;) {
+            if (!ended[i]) continue;
+            httplib::detail::close_socket(lingering_[i].sock);
+            lingering_.erase(lingering_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        // To a worker, in the order they came, while their address has room for one more body being read
+        for (auto it = waiting_.begin(); it != waiting_.end();) {
+            Waiting& w = *it;
+            if (w.ready && reading_[w.address] < limits_.bodiesPerAddress) {
+                reading_[w.address]++;
+                auto serving = std::make_shared<Serving>(Serving{this, std::move(w), now + limits_.body, false, false});
+                serving_.push_back(serving);
+                it = waiting_.erase(it);
+                if (!pool_->enqueue([this, serving] { serve(serving); })) {
+                    serving_.remove(serving);
+                    forgetLocked(serving->connection.address, true);
+                    httplib::detail::close_socket(serving->connection.sock);
+                }
+                continue;
+            }
+            if (reading_[w.address] == 0) reading_.erase(w.address);
+            if (w.deadline <= now) {
+                if (w.ready) {
+                    closeAfterLocked(w.sock, refusal(503, "Service Unavailable", "busy",
+                                                     std::format("{} requests from this address are still sending their bodies; try "
+                                                                 "again in a moment", limits_.bodiesPerAddress)));
+                } else if (w.seen > 0) {
+                    closeAfterLocked(w.sock, refusal(408, "Request Timeout", "request_timeout",
+                                                     std::format("the request line and headers did not arrive within {} seconds",
+                                                                 std::chrono::duration_cast<std::chrono::seconds>(limits_.headers).count())));
+                } else {
+                    closeAfterLocked(w.sock, {});  // idle, or closed by the client: nothing to answer
+                }
+                forgetLocked(w.address, false);
+                it = waiting_.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        // A request whose handler has not started in time (a body sent a byte at a time): its read ends now
+        for (const auto& s : serving_) {
+            if (!s->handling && !s->ended && s->deadline <= now) {
+                s->ended = true;
+                httplib::detail::shutdown_socket(s->connection.sock);
+            }
+        }
+    }
+}
+
+void GuardedServer::handling() {
+    Serving* s = current_;
+    if (!s) return;
+    {
+        std::lock_guard lock(s->server->mutex_);
+        if (s->handling) return;
+        s->handling = true;
+        s->server->forgetLocked(s->connection.address, true);
+    }
+    s->server->wake();  // a request of the same address may wait for this one's place
+}
+
+void GuardedServer::serve(std::shared_ptr<Serving> serving) {
+    Waiting& c = serving->connection;
+    current_ = serving.get();
+    bool keep = false;
+    {
+        httplib::detail::SocketStream stream(c.sock, read_timeout_sec_, read_timeout_usec_, write_timeout_sec_, write_timeout_usec_);
+        for (;;) {
+            c.served++;
+            bool closeConnection = c.served >= keep_alive_max_count_;
+            {
+                std::lock_guard lock(mutex_);
+                closeConnection = closeConnection || stopping_;
+            }
+            bool connectionClosed = false;
+            bool ok = serve_guarded([&] {
+                return process_request(stream, c.address, c.port, c.localAddress, c.localPort, closeConnection, connectionClosed, nullptr);
+            });
+            if (!ok || connectionClosed || closeConnection) break;
+            if (!stream.is_readable()) {
+                keep = true;
+                break;
+            }
+            // The next request came with this one (pipelined) and is read already: served here, as a new arrival
+            std::lock_guard lock(mutex_);
+            if (serving->handling) {
+                serving->handling = false;
+                arriving_[c.address]++;
+                reading_[c.address]++;
+            }
+            serving->deadline = SteadyClock::now() + limits_.body;
+        }
+    }
+    current_ = nullptr;
+    std::unique_lock lock(mutex_);
+    serving_.remove(serving);
+    if (!serving->handling) forgetLocked(c.address, true);
+    if (keep && !serving->ended && !stopping_) {
+        admitLocked(std::move(c), false);  // the next request waits in the gate, not here
+        lock.unlock();
+        wake();
+        return;
+    }
+    lock.unlock();
+    httplib::detail::drain_and_close_socket(c.sock);
+    wake();
+}
+
+namespace {
+
+/// Marks the request on this thread as being handled (GuardedServer::handling) for the handler's lifetime.
+void enteringHandler() { GuardedServer::handling(); }
+
+}  // namespace
+
 WebServer::WebServer(ApiService& api, Auth& auth, McpServer& mcp, Fleet* fleet)
-    : api_(api), auth_(auth), mcp_(mcp), fleet_(fleet), server_(std::make_unique<httplib::Server>()) {
+    : api_(api), auth_(auth), mcp_(mcp), fleet_(fleet) {
     addRoutes();
-    registerRoutes();
+}
+
+namespace {
+
+/// Whether `address` (as inet_ntop writes it) is one of this device's, from a list made at most every 30 s: the
+/// Origin check runs on every MCP request, and listing the interfaces is a system call or two, not a socket
+bool isDeviceAddress(const std::string& address) {
+    static std::mutex mutex;
+    static std::vector<std::string> addresses;
+    static std::chrono::steady_clock::time_point listedAt{};
+    std::lock_guard lock(mutex);
+    auto now = std::chrono::steady_clock::now();
+    if (listedAt == std::chrono::steady_clock::time_point{} || now - listedAt > std::chrono::seconds(30)) {
+        addresses = deviceAddresses();
+        listedAt = now;
+    }
+    return std::find(addresses.begin(), addresses.end(), address) != addresses.end();
+}
+
+}  // namespace
+
+bool WebServer::isOwnOrigin(std::string_view origin) {
+    size_t scheme = origin.find("://");
+    if (scheme == std::string_view::npos || (origin.substr(0, scheme) != "http" && origin.substr(0, scheme) != "https")) return false;
+    std::string_view rest = origin.substr(scheme + 3);
+    std::string host;
+    if (rest.starts_with('[')) {
+        size_t bracket = rest.find(']');
+        if (bracket == std::string_view::npos) return false;
+        host = rest.substr(1, bracket - 1);
+        rest = rest.substr(bracket + 1);
+    } else {
+        size_t colon = rest.find(':');
+        host = rest.substr(0, colon);
+        rest = colon == std::string_view::npos ? std::string_view() : rest.substr(colon);
+    }
+    // Nothing but an optional port may follow (an Origin has no path)
+    if (!rest.empty() && (rest.size() < 2 || rest[0] != ':' ||
+                          !std::all_of(rest.begin() + 1, rest.end(), [](char c) { return c >= '0' && c <= '9'; }))) {
+        return false;
+    }
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (host.ends_with('.')) host.pop_back();
+    if (host.empty()) return false;
+    if (host == "localhost" || host.ends_with(".localhost")) return true;
+    in_addr v4{};
+    in6_addr v6{};
+    char canonical[INET6_ADDRSTRLEN] = {};
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        if (host.starts_with("127.")) return true;
+        return inet_ntop(AF_INET, &v4, canonical, sizeof(canonical)) && isDeviceAddress(canonical);
+    }
+    if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&v6)) return true;
+        return inet_ntop(AF_INET6, &v6, canonical, sizeof(canonical)) && isDeviceAddress(canonical);
+    }
+    // A name: only this device's own (never resolved, so a rebound name cannot pass as one of its addresses)
+    std::string name = net::hostname();
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (name.empty()) return false;
+    std::string shortName = name.substr(0, name.find('.'));
+    return host == name || host == shortName || host == shortName + ".local";
 }
 
 json WebServer::plcList() const { return fleet_ ? fleet_->plcs() : api_.listPlcs(); }
@@ -263,8 +888,7 @@ void WebServer::streamFromDevice(const Request& req, Response& res) {
     if (auto ready = fleet_->available(*url); !ready) {
         throw ApiError(ready.error().status, ready.error().code, std::format("PLC '{}': {}", id, ready.error().message));
     }
-    if (streams_ >= kMaxStreams) throw ApiError(503, "busy", "too many live connections; close other panel tabs");
-    streams_++;
+    takeStreamSlot();
     auto authorized = stillAuthorized(req);
     std::string target = req.target;
     std::string device = *url;
@@ -301,20 +925,34 @@ void WebServer::streamFromDevice(const Request& req, Response& res) {
 WebServer::~WebServer() { stop(); }
 
 std::expected<int, std::string> WebServer::start(const std::string& listen, int port, bool tryNext) {
-    int last = tryNext ? port + 10 : port;
+    int last = tryNext && port > 0 ? std::min(port + 10, 65535) : port;
     for (int p = port; p <= last; p++) {
-        if (server_->bind_to_port(listen, p)) {
+        // httplib marks a server whose bind failed as finished: each port gets a new one
+        newServer();
+        int bound = p;
+        if (p == 0) bound = server_->bind_to_any_port(listen);
+        else if (!server_->bind_to_port(listen, p)) bound = -1;
+        if (bound > 0) {
             thread_ = std::thread([this] { server_->listen_after_bind(); });
             server_->wait_until_ready();
-            api_.setWebEndpoint(listen, p);
-            return p;
+            api_.setWebEndpoint(listen, bound);
+            return bound;
         }
-        // httplib marks a server whose bind failed as finished: try the next port with a new one
-        server_ = std::make_unique<httplib::Server>();
-        registerRoutes();
     }
-    return std::unexpected(tryNext ? std::format("cannot listen on {} ports {}-{}", listen, port, last)
-                                   : std::format("cannot listen on {}:{}", listen, port));
+    // Say why: an address the device does not have is fixed differently from a busy port ("" is every interface to httplib)
+    if (!listen.empty() && !isOwnAddress(listen)) {
+        std::string mine;
+        for (const std::string& a : deviceAddresses()) mine += (mine.empty() ? "" : ", ") + a;
+        return std::unexpected(std::format("cannot listen on {}: this device has no such address{}", listen,
+                                           mine.empty() ? std::string() : std::format(" (its addresses: {})", mine)));
+    }
+    return std::unexpected(last != port ? std::format("cannot listen on {} ports {}-{}", listen, port, last)
+                                        : std::format("cannot listen on {}:{}", listen, port));
+}
+
+void WebServer::newServer() {
+    server_ = std::make_unique<GuardedServer>(limits_);
+    registerRoutes();
 }
 
 void WebServer::stop() {
@@ -330,7 +968,7 @@ std::optional<Principal> WebServer::authenticate(const Request& req, bool& viaCo
         // Wrong tokens are limited per address. A correct token nobody could have guessed still works from
         // a waiting address: one misconfigured client must not lock out the others behind it (NAT, a fleet)
         if (auto wait = auth_.blockedFor(Attempt::Token, req.remote_addr); wait && !(who && auth_.unguessable(*bearer))) {
-            throw ApiError(429, "too_many_attempts", std::format("too many wrong tokens from this address; try again in {} seconds", wait));
+            throw tooManyAttempts(std::format("too many wrong tokens from this address; try again in {} seconds", wait), wait);
         }
         if (!who) auth_.recordFailure(Attempt::Token, req.remote_addr);
         // A fleet says who asked it. Only an admin token may say so (it could do the change itself), and the
@@ -365,11 +1003,12 @@ void WebServer::registerRoutes() {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
 #endif
     });
-    server_->new_task_queue = [] { return new httplib::ThreadPool(8, 64); };
     // Above the 1 MB program limit, so an oversized program gets the store's clear refusal, not a bare 413
     server_->set_payload_max_length(2 * 1024 * 1024);
     server_->set_read_timeout(std::chrono::seconds(30));
     server_->set_write_timeout(std::chrono::seconds(10));
+    // What a kept-alive connection is told: less than the gate's deadline, so its next request comes in time
+    server_->set_keep_alive_timeout(std::max<std::chrono::milliseconds>(limits_.headers / 2, std::chrono::seconds(1)));
 
     server_->set_post_routing_handler([](const Request& req, Response& res) {
         res.set_header("X-Content-Type-Options", "nosniff");
@@ -383,6 +1022,7 @@ void WebServer::registerRoutes() {
 
     for (const Route& route : routes_) {
         auto handler = [this, &route](const Request& req, Response& res) {
+            enteringHandler();
             try {
                 Principal principal{"anonymous", Role::Viewer, false, {}, {}};
                 if (route.access != Access::Public) {
@@ -421,17 +1061,30 @@ void WebServer::registerRoutes() {
         else if (route.method == "DELETE") server_->Delete(route.path, handler);
     }
 
-    server_->Post("/mcp", [this](const Request& req, Response& res) { handleMcp(req, res); });
+    server_->Post("/mcp", [this](const Request& req, Response& res) {
+        enteringHandler();
+        handleMcp(req, res);
+    });
     auto mcpOnlyPost = [](const Request&, Response& res) {
+        enteringHandler();
         res.status = 405;
         res.set_header("Allow", "POST");
     };
     server_->Get("/mcp", mcpOnlyPost);
     server_->Delete("/mcp", mcpOnlyPost);
 
-    server_->Get("/", [this](const Request& req, Response& res) { serveFile(req, res, "index.html"); });
-    server_->Get(R"(/assets/(.+))", [this](const Request& req, Response& res) { serveFile(req, res, req.matches[1].str()); });
-    server_->Get("/favicon.ico", [this](const Request& req, Response& res) { serveFile(req, res, "icon.svg"); });
+    server_->Get("/", [this](const Request& req, Response& res) {
+        enteringHandler();
+        serveFile(req, res, "index.html");
+    });
+    server_->Get(R"(/assets/(.+))", [this](const Request& req, Response& res) {
+        enteringHandler();
+        serveFile(req, res, req.matches[1].str());
+    });
+    server_->Get("/favicon.ico", [this](const Request& req, Response& res) {
+        enteringHandler();
+        serveFile(req, res, "icon.svg");
+    });
 
     server_->set_error_handler([](const Request& req, Response& res) {
         if (res.status == 404 && res.body.empty() && req.path.starts_with("/api/")) {
@@ -475,11 +1128,15 @@ void WebServer::handleMcp(const Request& req, Response& res) {
         sendJson(res, status, {{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", code}, {"message", message}}}});
     };
     try {
-        // DNS-rebinding protection (MCP spec): a browser origin must match the host it talks to
-        std::string origin = req.get_header_value("Origin");
-        if (!origin.empty()) {
-            std::string host = req.get_header_value("Host");
-            if (!origin.ends_with("://" + host)) throw ApiError(403, "forbidden", "origin not allowed");
+        // DNS-rebinding protection (MCP spec): a browser page may call /mcp only from this device itself. Host
+        // proves nothing: a page whose name is rebound to this device sends its own name as Host and as Origin
+        if (req.has_header("Origin")) {
+            std::string origin = req.get_header_value("Origin");
+            if (!isOwnOrigin(origin)) {
+                throw ApiError(403, "forbidden", std::format("Origin '{}' is not this device: /mcp takes browser requests only from "
+                                                             "pages of this device (localhost, its addresses or its host name); "
+                                                             "an agent sends no Origin", onBehalfName(origin)));
+            }
         }
         bool viaCookie = false;
         auto who = authenticate(req, viaCookie);
@@ -488,8 +1145,8 @@ void WebServer::handleMcp(const Request& req, Response& res) {
             throw ApiError(401, "unauthorized", "send an API token as 'Authorization: Bearer <token>' (create one under Users and tokens)");
         }
         // Streamable HTTP: a version the client says it speaks but the server does not is a 400 (MCP 2025-06-18)
+        std::string version = req.get_header_value("MCP-Protocol-Version");
         if (req.has_header("MCP-Protocol-Version")) {
-            std::string version = req.get_header_value("MCP-Protocol-Version");
             if (!McpServer::supportsProtocol(version)) {
                 rpcError(400, -32600, std::format("unsupported MCP-Protocol-Version '{}'; this server speaks {}", version,
                                                   McpServer::supportedProtocols()));
@@ -502,20 +1159,14 @@ void WebServer::handleMcp(const Request& req, Response& res) {
             return;
         }
         if (message.is_array()) {
-            // A JSON-RPC batch (protocol versions before 2025-06-18): every element on its own
-            if (message.empty()) {
-                rpcError(400, -32600, "Invalid Request: an empty batch");
+            // A JSON-RPC batch (protocol versions before 2025-06-18), within the limits of one request's cost
+            McpServer::BatchAnswer answer = mcp_.handleBatch(message, *who, version);
+            if (!answer.body) {
+                res.status = 202;
                 return;
             }
-            json responses = json::array();
-            for (const json& m : message) {
-                if (auto r = mcp_.handle(m, *who)) responses.push_back(*r);
-            }
-            if (responses.empty()) {
-                res.status = 202;
-            } else {
-                sendJson(res, 200, responses);
-            }
+            res.status = answer.refused ? 400 : 200;
+            res.set_content(*answer.body, "application/json");
             return;
         }
         auto response = mcp_.handle(message, *who);
@@ -533,8 +1184,17 @@ void WebServer::handleMcp(const Request& req, Response& res) {
     }
 }
 
+void WebServer::takeStreamSlot() {
+    // One step: two requests that both saw a free place must not both take it
+    if (streams_.fetch_add(1) >= kMaxStreams) {
+        streams_.fetch_sub(1);
+        ApiError busy(503, "busy", std::format("too many live connections (at most {}); close other panel tabs", kMaxStreams));
+        busy.retryAfterS = 5;
+        throw busy;
+    }
+}
+
 void WebServer::streamPlc(const std::string& id, Response& res, std::function<bool()> authorized) {
-    if (streams_ >= kMaxStreams) throw ApiError(503, "busy", "too many live connections; close other panel tabs");
     api_.getPlc(id);  // 404 before the stream starts
 
     struct State {
@@ -545,7 +1205,7 @@ void WebServer::streamPlc(const std::string& id, Response& res, std::function<bo
         std::chrono::steady_clock::time_point lastAuth = std::chrono::steady_clock::now();
     };
     auto state = std::make_shared<State>();
-    streams_++;
+    takeStreamSlot();  // given back by the provider's releaser below
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
     res.set_chunked_content_provider(
@@ -587,7 +1247,6 @@ void WebServer::streamPlc(const std::string& id, Response& res, std::function<bo
 }
 
 void WebServer::streamEvents(Response& res, uint64_t sinceSeq, std::function<bool()> authorized) {
-    if (streams_ >= kMaxStreams) throw ApiError(503, "busy", "too many live connections; close other panel tabs");
     struct State {
         uint64_t logSeq = 0;
         std::chrono::steady_clock::time_point lastPlcs{};
@@ -596,7 +1255,7 @@ void WebServer::streamEvents(Response& res, uint64_t sinceSeq, std::function<boo
     };
     auto state = std::make_shared<State>();
     state->logSeq = sinceSeq;
-    streams_++;
+    takeStreamSlot();  // given back by the provider's releaser below
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
     res.set_chunked_content_provider(
@@ -679,7 +1338,11 @@ void WebServer::addRoutes() {
             json b = body(req);
             auto session = auth_.setup(b.value("setup_code", ""), b.value("username", ""), b.value("password", ""),
                                        req.remote_addr);
-            if (!session) throw ApiError(422, session.error() == Auth::kWrongSetupCode ? "wrong_setup_code" : "invalid", session.error());
+            if (!session) {
+                const AuthError& e = session.error();
+                if (e.kind == AuthError::Blocked) throw tooManyAttempts(e, e.retryAfterS);
+                throw ApiError(422, e.kind == AuthError::Wrong ? "wrong_setup_code" : "invalid", e);
+            }
             setSessionCookie(res, *session);
             sendJson(res, 200, {{"user", {{"name", b.value("username", "")}, {"role", "admin"}}}});
         });
@@ -694,7 +1357,8 @@ void WebServer::addRoutes() {
             switch (check.result) {
                 case Auth::SetupCodeCheck::Ok: sendJson(res, 200, {{"ok", true}}); return;
                 case Auth::SetupCodeCheck::Done: throw ApiError(409, "setup_done", check.message);
-                case Auth::SetupCodeCheck::Blocked: throw ApiError(429, "too_many_attempts", check.message);
+                case Auth::SetupCodeCheck::Blocked:
+                    throw tooManyAttempts(check.message, auth_.blockedFor(Attempt::Password, req.remote_addr));
                 case Auth::SetupCodeCheck::Wrong: throw ApiError(403, "wrong_setup_code", check.message);
             }
         });
@@ -703,7 +1367,12 @@ void WebServer::addRoutes() {
             json b = body(req);
             std::string user = b.value("username", "");
             auto session = auth_.login(user, b.value("password", ""), req.remote_addr);
-            if (!session) throw ApiError(401, "unauthorized", session.error());
+            if (!session) {
+                // Waiting is not a wrong password: 429 with how long, so a client waits instead of asking again
+                const AuthError& e = session.error();
+                if (e.kind == AuthError::Blocked || e.kind == AuthError::Busy) throw tooManyAttempts(e, e.retryAfterS);
+                throw ApiError(401, "unauthorized", e);
+            }
             setSessionCookie(res, *session);
             auto principal = auth_.session(*session);
             sendJson(res, 200, {{"user", {{"name", user}, {"role", roleName(principal ? principal->role : Role::Viewer)}}}});
@@ -719,12 +1388,12 @@ void WebServer::addRoutes() {
         [this](const Request&, Response& res, const Principal&) { sendJson(res, 200, fleet_ ? fleet_->status() : api_.status()); });
     add("GET", "/api/v1/logs", "Log records (?since=&level=&plc=&limit=)", Viewer,
         [this](const Request& req, Response& res, const Principal&) {
-            sendJson(res, 200, api_.logs(static_cast<uint64_t>(intParam(req, "since", 0, 0)), param(req, "level"),
-                                         param(req, "plc"), static_cast<size_t>(intParam(req, "limit", 500, 1, 2000))));
+            sendJson(res, 200, api_.logs(seqParam(req, "since"), param(req, "level"), param(req, "plc"),
+                                         static_cast<size_t>(intParam(req, "limit", 500, 1, 2000))));
         });
     add("GET", "/api/v1/events", "Live log records and PLC summaries (Server-Sent Events)", Viewer,
         [this](const Request& req, Response& res, const Principal&) {
-            streamEvents(res, static_cast<uint64_t>(std::max(0, intParam(req, "since", 0))), stillAuthorized(req));
+            streamEvents(res, seqParam(req, "since"), stillAuthorized(req));
         });
     add("GET", "/api/v1/settings", "Web and log settings", Admin,
         [this](const Request&, Response& res, const Principal&) { sendJson(res, 200, api_.settings()); });
@@ -845,7 +1514,7 @@ void WebServer::addRoutes() {
         [this, id](const Request& req, Response& res, const Principal&) {
             // {"source", "tags"}: check against other tags than the PLC's (e.g. before setting them up)
             json tags = nullptr;
-            if (req.get_header_value("Content-Type").starts_with("application/json")) {
+            if (mediaType(req) == "application/json") {
                 json b = body(req);
                 if (b.is_object() && b.contains("tags")) tags = b["tags"];
             }
@@ -923,9 +1592,14 @@ void WebServer::addRoutes() {
         [this](const Request& req, Response& res, const Principal&) {
             // Limited like the setup code: per address, wrong codes make it wait
             if (auto wait = auth_.blockedFor(Attempt::Password, req.remote_addr)) {
-                throw ApiError(429, "too_many_attempts", std::format("too many wrong codes from this address; try again in {} seconds", wait));
+                throw tooManyAttempts(std::format("too many wrong codes from this address; try again in {} seconds", wait), wait);
             }
-            sendJson(res, 200, api_.pair(body(req), req.remote_addr));
+            try {
+                sendJson(res, 200, api_.pair(body(req), req.remote_addr));
+            } catch (ApiError& e) {
+                if (e.status == 429) e.retryAfterS = std::max<int64_t>(1, auth_.blockedFor(Attempt::Password, req.remote_addr));
+                throw;
+            }
         });
     add("DELETE", "/api/v1/pair", "Leave the fleet: revokes the token this request signs in with", Admin,
         [this](const Request& req, Response& res, const Principal& who) { sendJson(res, 200, api_.unpair(bearerToken(req).value_or(""), &who)); });
@@ -934,15 +1608,19 @@ void WebServer::addRoutes() {
     add("POST", "/api/v1/modbus/read", "Read from any Modbus TCP device ({host, port, area, address, count})", Admin,
         [this](const Request& req, Response& res, const Principal&) { sendJson(res, 200, api_.modbusRead(body(req))); });
     add("POST", "/api/v1/modbus/write", "Write to any Modbus TCP device ({host, port, area, address, values})", Admin,
-        [this](const Request& req, Response& res, const Principal&) { sendJson(res, 200, api_.modbusWrite(body(req))); });
+        [this](const Request& req, Response& res, const Principal& who) { sendJson(res, 200, api_.modbusWrite(body(req), &who)); });
 
     if (fleet_) {
         add("GET", "/api/v1/fleet/devices", "The fleet's devices: [{url, plc, online, error, source}]", Viewer,
             [this](const Request&, Response& res, const Principal&) { sendJson(res, 200, fleet_->devices()); });
         add("POST", "/api/v1/fleet/devices", "Adopt a device: {url, code} (its pairing code) or {url, token}", Admin,
-            [this](const Request& req, Response& res, const Principal&) { sendJson(res, 201, fleetCall(fleet_->addDevice(body(req)))); });
+            [this](const Request& req, Response& res, const Principal& who) {
+                sendJson(res, 201, fleetCall(fleet_->addDevice(body(req), authorOf(&who))));
+            });
         add("DELETE", "/api/v1/fleet/devices/:plc", "Remove a device (its token is revoked on it when it is reachable)", Admin,
-            [this](const Request& req, Response& res, const Principal&) { sendJson(res, 200, fleetCall(fleet_->removeDevice(req.path_params.at("plc")))); });
+            [this](const Request& req, Response& res, const Principal& who) {
+                sendJson(res, 200, fleetCall(fleet_->removeDevice(req.path_params.at("plc"), authorOf(&who))));
+            });
     }
 
     // A fleet has no PLC of its own: every route about one PLC goes to the device that runs it,

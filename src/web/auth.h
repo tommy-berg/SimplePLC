@@ -13,8 +13,9 @@ namespace simpleplc::web {
 
 enum class Role { Viewer, Admin };
 
-/// What a client tried; each kind has its own failure count.
-enum class Attempt { Password, Token };
+/// What a client tried; each kind has its own failure count. Password: setup and pairing codes (per address);
+/// Login: passwords at sign-in (per address and user name, and all user names of an address together).
+enum class Attempt { Password, Token, Login };
 
 std::string_view roleName(Role role);
 std::optional<Role> parseRole(std::string_view name);
@@ -30,6 +31,28 @@ struct Principal {
     bool token = false;  ///< authenticated with a bearer token (no CSRF check needed)
     std::string session; ///< the session id when signed in with a cookie
     std::string onBehalfOf;  ///< for an admin token relaying for someone (a fleet): who asked it; for events only
+    /// The user whose access this is: the signed-in user, or for a token the user who created it (directly, through
+    /// other tokens or with a pairing code). Removing that user revokes what it creates. Empty for SIMPLEPLC_TOKEN
+    /// and for tokens that belong to nobody.
+    std::string owner{};
+};
+
+/// Why Auth refused something: the text is the message for the user, `kind` says which refusal it is (so the API
+/// can answer with the right status) and `retryAfterS` how long to wait (Blocked, Busy).
+struct AuthError : std::string {
+    enum Kind {
+        Invalid,   ///< the request breaks a rule (user name, password strength, the last administrator)
+        Wrong,     ///< a wrong password, setup code or current password
+        NotFound,  ///< no such user
+        Exists,    ///< the user exists already
+        Blocked,   ///< too many failures: wait retryAfterS seconds
+        Busy,      ///< as many checks are running as failures may still come: try again in a moment
+        Done,      ///< setup is already done
+    };
+    AuthError(Kind refusal, std::string message, int64_t waitS = 0)
+        : std::string(std::move(message)), kind(refusal), retryAfterS(waitS) {}
+    Kind kind;
+    int64_t retryAfterS;
 };
 
 struct UserInfo {
@@ -58,14 +81,22 @@ struct TokenInfo {
  * - Sessions: random ids held in memory (a restart signs everybody out).
  * - First run: until a user exists, a one-time setup token printed on the
  *   console is required to create the first administrator.
- * - Failures count per client address: after 5 wrong passwords or setup codes
- *   (or 10 wrong bearer tokens) in 10 minutes, that address waits 30 seconds.
+ * - Failures count per client address: after 5 wrong setup or pairing codes (or 10
+ *   wrong bearer tokens) in 10 minutes, that address waits 30 seconds. Sign-ins count
+ *   per address and user name: 5 wrong passwords for one name, or 20 for all names
+ *   together, make that name (or the address) wait 30 seconds; a correct sign-in
+ *   clears only its own name's count. Checks running at the same time count as
+ *   failures that may still come, so parallel guesses cannot get past a limit and
+ *   parallel correct sign-ins are told to try again instead of locking the user out.
  *   A correct token that cannot be guessed (a generated one, or a SIMPLEPLC_TOKEN of
  *   at least 16 characters) still works from a waiting address: one misconfigured
  *   client must not lock out the others behind the same address.
+ * - Sessions: at most 20 per user; a new one ends that user's oldest.
+ * - Setup codes are compared without case and surrounding spaces (they are hex).
  * - Passwords: at least 8 characters, not the user name, not a very common password.
  *   Changing your own needs the current one.
- * - Removing a user revokes the tokens that user created.
+ * - Removing a user revokes the tokens that user created, the tokens those tokens
+ *   created, and the fleet tokens of the pairing codes the user made.
  * - SIMPLEPLC_TOKEN: an administrator token from the environment, for scripts
  *   and agents; it is never written to disk.
  *
@@ -91,12 +122,13 @@ public:
     /// Checks the setup code without using it (the panel asks for it before the account). Wrong codes
     /// count against the same per-address limit as setup().
     SetupCodeCheck checkSetupCode(std::string_view setupToken, const std::string& clientAddress);
-    std::expected<std::string, std::string> setup(std::string_view setupToken, const std::string& user,
-                                                  const std::string& password, const std::string& clientAddress);
+    /// Creates the first administrator; returns a session id. Refusals: Invalid, Wrong (the code), Blocked, Done.
+    std::expected<std::string, AuthError> setup(std::string_view setupToken, const std::string& user,
+                                                const std::string& password, const std::string& clientAddress);
 
-    /// Returns a session id.
-    std::expected<std::string, std::string> login(const std::string& user, const std::string& password,
-                                                  const std::string& clientAddress);
+    /// Returns a session id. Refusals: Wrong, Blocked (too many failures), Busy (too many checks at once).
+    std::expected<std::string, AuthError> login(const std::string& user, const std::string& password,
+                                                const std::string& clientAddress);
     void logout(const std::string& session);
     std::optional<Principal> session(const std::string& session);
     /// Records the use (last_used, in memory) and never writes a file: a request must not wait for the disk.
@@ -113,14 +145,17 @@ public:
     void recordFailure(Attempt kind, const std::string& clientAddress);
 
     std::vector<UserInfo> users() const;
-    std::expected<void, std::string> addUser(const std::string& name, const std::string& password, Role role);
-    /// Removes the user, signs them out and revokes the tokens they created; returns those tokens.
-    std::expected<std::vector<TokenInfo>, std::string> removeUser(const std::string& name);
+    /// Refusals: Invalid, Exists.
+    std::expected<void, AuthError> addUser(const std::string& name, const std::string& password, Role role);
+    /// Removes the user, signs them out and revokes the tokens they own (Principal::owner); returns those tokens.
+    /// Refusals: NotFound, Invalid (the last administrator).
+    std::expected<std::vector<TokenInfo>, AuthError> removeUser(const std::string& name);
     /// Also signs the user out everywhere except `keepSession` (the session making the change). With
     /// `currentPassword`, refuses unless it is the user's current password (limited like logins).
-    std::expected<void, std::string> setPassword(const std::string& name, const std::string& password,
-                                                 const std::string& keepSession = {},
-                                                 const std::optional<std::string>& currentPassword = std::nullopt);
+    /// Refusals: Invalid, NotFound, Wrong (the current password), Blocked, Busy.
+    std::expected<void, AuthError> setPassword(const std::string& name, const std::string& password,
+                                               const std::string& keepSession = {},
+                                               const std::optional<std::string>& currentPassword = std::nullopt);
 
     std::vector<TokenInfo> tokens() const;
     /// Returns the token's info and its secret (shown to the user once). `creatorUser`: the signed-in
@@ -136,8 +171,11 @@ public:
     struct PairingCode {
         std::string code;
         int64_t expiresMs = 0;  ///< Unix epoch milliseconds
+        std::string createdBy{};  ///< who asked for it (a user's or a token's name)
+        std::string owner{};      ///< the user it belongs to (Principal::owner): the fleet's token is theirs too
     };
-    PairingCode newPairingCode();
+    /// `createdBy` and `owner`: who asks for the code (see PairingCode); the fleet's token records them.
+    PairingCode newPairingCode(const std::string& createdBy = {}, const std::string& owner = {});
     /// Trades the pairing code for the fleet's token (its info and secret). Wrong codes count against the same
     /// per-address limit as setup codes and passwords. Errors: (HTTP status, message).
     std::expected<std::pair<TokenInfo, std::string>, std::pair<int, std::string>> pair(std::string_view code, const std::string& fleet,
@@ -166,12 +204,19 @@ private:
     struct Session {
         std::string user;
         Role role;
-        std::chrono::steady_clock::time_point expires;
+        std::chrono::steady_clock::time_point expires;  // every session lives as long: the earliest is the oldest
     };
     struct Failures {
         int count = 0;
+        int inFlight = 0;  // slow checks running now (beginAttemptLocked)
         std::chrono::steady_clock::time_point first;
         std::chrono::steady_clock::time_point blockedUntil;
+    };
+    /// One failure count: a kind and a key (an address, or an address and a user name) with its limit.
+    struct Limit {
+        Attempt kind;
+        std::string key;
+        int most;
     };
 
     std::expected<void, std::string> saveLocked() const;
@@ -179,6 +224,13 @@ private:
     SetupCodeCheck checkSetupCodeLocked(std::string_view setupToken, const std::string& clientAddress);
     int64_t blockedForLocked(Attempt kind, const std::string& clientAddress);
     void recordFailureLocked(Attempt kind, const std::string& clientAddress);
+    void recordFailureLocked(const Limit& limit);
+    /// Before a slow check (a password hash) counted against `limits`: refused while one of them is blocked, or while
+    /// its failures and the checks in progress reach its limit. Otherwise counts this check as in progress until
+    /// endAttemptLocked, which records its failure or, after a success, clears the first limit's count.
+    std::optional<AuthError> beginAttemptLocked(const std::vector<Limit>& limits, const std::string& blockedMessage);
+    void endAttemptLocked(const std::vector<Limit>& limits, bool failed);
+    static int limitFor(Attempt kind);
     static std::optional<std::string> checkPassword(const std::string& password, const std::string& user);
     static User makeUser(const std::string& name, const std::string& password, Role role);
     static bool verify(const User& user, const std::string& password);

@@ -40,7 +40,7 @@ enum class Op : uint16_t {
     Not,                      ///< a := NOT b
     Shl, Shr, Rol, Ror,       ///< a := op(b, c); c is an LINT count
     Min, Max,                 ///< a := min/max(b, c)
-    Conv,                     ///< a (type d) := b (type `type`); flags: kConvTruncate
+    Conv,                     ///< a (type d) := b (type `type`); flags: kConvTruncate, kConvSaturate
     TimeMul, TimeDiv,         ///< a (duration `type`) := b op c; c of kind d
     Math,                     ///< a := fn(b), fn = flags (MathFn), REAL/LREAL
     GetBit,                   ///< a (BOOL) := bit d of b (`type` bit string)
@@ -84,6 +84,7 @@ enum class Op : uint16_t {
 enum class MathFn : uint8_t { Sqrt, Ln, Log, Exp, Sin, Cos, Tan, Asin, Acos, Atan };
 enum class CmpKind : uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 constexpr uint8_t kConvTruncate = 1;
+constexpr uint8_t kConvSaturate = 2;  ///< ULINT → LINT: 2^63 and more become the largest LINT (positions, indexes)
 
 struct Insn {
     Op op = Op::Nop;
@@ -135,8 +136,10 @@ struct VarEntry {
     uint8_t flags = 0;        ///< VarFlags
     bool hasRange = false;    ///< a subrange: monitoring writes must stay within [low, high]
     int64_t low = 0, high = 0;
-    /// Arrays shown as one entry (more than 1024 elements): the full definition of the type (bounds,
-    /// element type, struct and block layouts), so an online change keeps the bytes only for the same definition
+    /// Arrays shown as one entry (more than 1024 elements, or more than 16,384 entries listed): the full
+    /// definition of the type (bounds, element type, struct and block layouts). For a variable inside
+    /// function block instances, also the types of those blocks, outermost first (" IN TON"). An online
+    /// change keeps the bytes only when this is the same
     std::string typeSig;
 };
 enum VarFlags : uint8_t { kVarRetain = 1, kVarConstant = 2, kVarExternal = 4, kVarInput = 8, kVarOutput = 16 };
@@ -155,6 +158,38 @@ struct EnumInfo {
     std::vector<std::pair<int64_t, std::string>> values;
 };
 
+/**
+ * The layout of a type in the data block, for online change and retentive memory: they follow every
+ * element and member by its path, whether the variable table lists it one by one or as one entry.
+ * Nodes refer to their parts by index; parts come before the nodes made of them.
+ */
+struct TypeNode {
+    enum class Kind : uint8_t { Scalar, Array, Struct, Block };
+    struct Member {
+        std::string name;    ///< upper case
+        uint32_t node = 0;
+        uint32_t offset = 0;
+        uint8_t flags = 0;   ///< VarFlags of the member (a block's RETAIN, CONSTANT, inputs and outputs)
+    };
+    Kind kind = Kind::Scalar;
+    uint32_t size = 0;
+    std::string sig;         ///< the full definition: equal signatures, the same bytes mean the same values
+    bool constants = false;  ///< a CONSTANT member somewhere inside
+    // Scalar: a leaf, as the variable table describes it
+    uint8_t scalar = 0;      ///< TypeKind
+    bool hasRange = false;
+    int64_t low = 0, high = 0;
+    std::string typeName;    ///< as declared (an enumeration by its name)
+    std::vector<std::pair<int64_t, std::string>> enumValues;  ///< an enumeration's values (names upper case)
+    // Array
+    std::vector<st::ArrayDim> dims;
+    uint32_t element = 0;
+    uint32_t stride = 0;     ///< bytes from one element to the next
+    // Struct, Block (a function block instance; `block` is the block type's name)
+    std::vector<Member> members;  ///< a block's instance variables (not its VAR_IN_OUT references)
+    std::string block;
+};
+
 struct LineEntry {
     uint32_t pc = 0;
     uint16_t file = 0;
@@ -167,7 +202,7 @@ struct LineEntry {
  * from disk.
  */
 struct Image {
-    static constexpr uint32_t kFormat = 3;  // 2: subrange limits in the variable table; 3: type signatures
+    static constexpr uint32_t kFormat = 4;  // 2: subrange limits in the variable table; 3: type signatures; 4: type nodes
 
     std::string compiler;               ///< compiler version
     std::array<uint8_t, 32> sourceHash{};  ///< SHA-256 of the sources and the tag table
@@ -193,6 +228,8 @@ struct Image {
     std::vector<Binding> bindings;
     std::vector<LineEntry> lines;       ///< sorted by pc
     std::vector<EnumInfo> enums;        ///< enumerations named by VarEntry::typeName
+    std::vector<TypeNode> types;        ///< layouts (vm/transfer.h)
+    uint32_t root = 0;                  ///< the PROGRAM instance's layout (a Block) in `types`
 
     /// Source line of an instruction (0 when unknown).
     LineEntry lineAt(uint32_t pc) const;

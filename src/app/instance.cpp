@@ -13,6 +13,7 @@
 #include "st/lexer.h"
 #include "st/outline.h"
 #include "st/values.h"
+#include "vm/transfer.h"
 #include "web/crypto.h"
 
 namespace simpleplc {
@@ -266,33 +267,70 @@ std::string someOf(const std::vector<std::string>& names) {
     return out;
 }
 
-/// The retentive memory as the file holds it: `retain` tags as JSON values, RETAIN variables as ST literals
-/// by task (the PLC's time is added when it is written). None when a running task delivered no snapshot in
-/// time: nothing is written then, the next second tries again.
-std::optional<json> retainedContent(const ProcessImage& image, const std::vector<std::shared_ptr<runtime::Task>>& tasks,
-                                    const std::vector<std::string>& names) {
-    json out = {{"tags", json::object()}, {"variables", json::object()}};
-    for (const TagDef& t : image.tags()) {
-        if (!t.retain) continue;
-        double v = image.readTag(t);
-        out["tags"][t.name] = t.type == TagType::Bool ? json(v != 0) : json(v);
+/// Tags a link writes (what it reads from its device, its status tag): never kept by retentive memory. At power-up
+/// they would look current before the link has exchanged anything; they start from what the device says.
+std::set<std::string> linkWrittenTags(const PlcConfig& config) {
+    std::set<std::string> out;
+    for (const LinkConfig& l : config.links) {
+        if (!l.statusTag.empty()) out.insert(l.statusTag);
+        for (const LinkMapping& m : l.read) out.insert(m.tag);
     }
+    return out;
+}
+
+/// The `retain` tags as retain.json holds them: JSON values by name.
+json retainedTags(const ProcessImage& image, const std::set<std::string>& fromLinks) {
+    json out = json::object();
+    for (const TagDef& t : image.tags()) {
+        if (!t.retain || fromLinks.count(t.name)) continue;
+        double v = image.readTag(t);
+        out[t.name] = t.type == TagType::Bool ? json(v != 0) : json(v);
+    }
+    return out;
+}
+
+/// An array shown as one entry (too large to list element by element) has no ST literal: its bytes, with
+/// the full definition of its type, so they go back only into the same definition.
+bool opaque(const vm::VarEntry& v) { return static_cast<st::TypeKind>(v.kind) == st::TypeKind::Array; }
+
+/// The RETAIN variables by task as retain.json holds them: ST literals by path (large arrays as their bytes).
+/// A task without a program keeps what `carried` holds for it, the values stored before it lost its program.
+/// None when a running task delivered no snapshot in time: nothing is written then, the next second tries again.
+std::optional<json> retainedVariables(const std::vector<std::shared_ptr<runtime::Task>>& tasks, const std::vector<std::string>& names,
+                                      const json& carried) {
+    json out = json::object();
     for (size_t i = 0; i < tasks.size() && i < names.size(); i++) {
-        if (!tasks[i]->image()) continue;  // no program
+        if (!tasks[i]->image()) {  // no program
+            if (auto it = carried.find(names[i]); it != carried.end()) out[names[i]] = *it;
+            continue;
+        }
         runtime::Task::Snapshot snap = tasks[i]->snapshot();
         if (!snap.image || !snap.data) return std::nullopt;
         json vars = json::object();
         for (const vm::VarEntry& v : snap.image->vars) {
             if ((v.flags & vm::kVarRetain) && snap.data->size() >= v.offset + v.size) {
-                vars[v.path] = st::variableText(*snap.image, v, snap.data->data());
+                vars[v.path] = opaque(v) ? json{{"type", v.typeSig}, {"bytes", st::variableHex(v, snap.data->data())}}
+                                         : json(st::variableText(*snap.image, v, snap.data->data()));
             }
         }
-        out["variables"][names[i]] = std::move(vars);
+        out[names[i]] = std::move(vars);
     }
     return out;
 }
 
+/// The retentive memory as the file holds it (the PLC's time is added when it is written).
+std::optional<json> retainedContent(const ProcessImage& image, const std::set<std::string>& fromLinks,
+                                    const std::vector<std::shared_ptr<runtime::Task>>& tasks, const std::vector<std::string>& names,
+                                    const json& carried) {
+    auto vars = retainedVariables(tasks, names, carried);
+    if (!vars) return std::nullopt;
+    return json{{"tags", retainedTags(image, fromLinks)}, {"variables", std::move(*vars)}};
+}
+
 constexpr const char* kPlcTimeKey = "plc_time_ns";
+constexpr auto kRetainTimeEvery = std::chrono::seconds(60);
+// Beyond this (146 years) the file is damaged: TIME() would overflow within the first cycle
+constexpr int64_t kPlcTimeMax = int64_t{1} << 62;
 
 /// What retain.json holds; an empty object when there is none, or when it is damaged (said in the log).
 json readRetained(const std::filesystem::path& dir, log::Scope& log) {
@@ -308,7 +346,7 @@ json readRetained(const std::filesystem::path& dir, log::Scope& log) {
 
 /// Gives the `retain` tags the values the file holds. Returns how many; what it skipped goes to `skipped`
 /// with the reason.
-size_t restoreTags(ProcessImage& image, const json& stored, std::vector<std::string>& skipped) {
+size_t restoreTags(ProcessImage& image, const json& stored, const std::set<std::string>& fromLinks, std::vector<std::string>& skipped) {
     size_t n = 0;
     if (!stored.is_object()) return n;
     std::vector<TagDef> tags = image.tags();
@@ -316,6 +354,8 @@ size_t restoreTags(ProcessImage& image, const json& stored, std::vector<std::str
         auto it = std::find_if(tags.begin(), tags.end(), [&](const TagDef& t) { return t.name == name; });
         if (it == tags.end() || !it->retain) {
             skipped.push_back(std::format("tag {} (not a retentive tag any more)", name));
+        } else if (fromLinks.count(name)) {
+            skipped.push_back(std::format("tag {} (a link writes it: it starts from what the device says)", name));
         } else if (!value.is_number() && !value.is_boolean()) {
             skipped.push_back(std::format("tag {} (not a value)", name));
         } else if (auto ok = image.writeTag(*it, value.is_boolean() ? (value.get<bool>() ? 1.0 : 0.0) : value.get<double>(),
@@ -329,33 +369,51 @@ size_t restoreTags(ProcessImage& image, const json& stored, std::vector<std::str
 }
 
 /// Gives the RETAIN variables of each task's program the values the file holds (ST literals by path). The
-/// tasks are not running yet: the values go straight into the programs' data.
+/// tasks are not running yet: the values go straight into the programs' data. The values of a task without a
+/// program go to `carried`: kept in the file, for the program the task gets later.
 size_t restoreVariables(const std::vector<std::shared_ptr<runtime::Task>>& tasks, const std::vector<std::string>& names,
-                        const json& stored, std::vector<std::string>& skipped) {
+                        const json& stored, std::vector<std::string>& skipped, json& carried) {
     size_t n = 0;
     if (!stored.is_object()) return n;
     for (size_t i = 0; i < tasks.size() && i < names.size(); i++) {
         auto it = stored.find(names[i]);
         if (it == stored.end() || !it->is_object()) continue;
         std::shared_ptr<const vm::Image> image = tasks[i]->image();
+        if (!image) {
+            carried[names[i]] = *it;
+            continue;
+        }
         for (const auto& [path, text] : it->items()) {
-            const vm::VarEntry* var = nullptr;
-            if (image) {
-                for (const vm::VarEntry& v : image->vars) {
-                    if (v.path == path && (v.flags & vm::kVarRetain)) var = &v;
+            // By path, whatever form the variable table lists the variable in now (one by one, or an array as one
+            // entry): an array that grew or a structure that gained a member keeps what it still has
+            std::expected<void, std::string> done = std::unexpected(std::string("not a value of its type"));
+            if (text.is_string()) {
+                auto leaf = vm::leafAt(*image, path);
+                if (!leaf || !(leaf->flags & vm::kVarRetain) || (leaf->flags & vm::kVarConstant)) {
+                    skipped.push_back(std::format("{} (task '{}' has no RETAIN variable of that name)", path, names[i]));
+                    continue;
+                }
+                auto bytes = st::literalBytes(*image, *leaf, text.get<std::string>());
+                if (!bytes) {
+                    skipped.push_back(std::format("{} ({})", path, bytes.error()));
+                    continue;
+                }
+                done = tasks[i]->editStopped([&](const vm::Image&, uint8_t* data) {
+                    std::memcpy(data + leaf->offset, bytes->data(), bytes->size());
+                });
+            } else if (text.is_object()) {
+                auto type = text.find("type");
+                auto hex = text.find("bytes");
+                if (type != text.end() && type->is_string() && hex != text.end() && hex->is_string()) {
+                    std::expected<uint64_t, std::string> written = std::unexpected(std::string());
+                    done = tasks[i]->editStopped([&](const vm::Image& program, uint8_t* data) {
+                        written = st::restoreHex(program, data, path, type->get<std::string>(), hex->get<std::string>());
+                    });
+                    if (done && !written) done = std::unexpected(written.error());
                 }
             }
-            if (!var || !text.is_string()) {
-                skipped.push_back(std::format("{} (task '{}' has no RETAIN variable of that name)", path, names[i]));
-                continue;
-            }
-            auto bytes = st::literalBytes(*image, *var, text.get<std::string>());
-            if (!bytes) {
-                skipped.push_back(std::format("{} ({})", path, bytes.error()));
-                continue;
-            }
-            if (auto ok = tasks[i]->write(path, std::move(*bytes)); !ok) {
-                skipped.push_back(std::format("{} ({})", path, ok.error()));
+            if (!done) {
+                skipped.push_back(std::format("{} ({})", path, done.error()));
                 continue;
             }
             n++;
@@ -376,27 +434,33 @@ void Instance::saveRetained(bool now) {
     std::shared_ptr<ProcessImage> image;
     std::vector<std::shared_ptr<runtime::Task>> tasks;
     std::vector<std::string> names;
+    json carried;
+    std::set<std::string> fromLinks;
     {
         std::lock_guard lock(mutex_);
         if (!open_ || (!now && std::chrono::steady_clock::now() - retainSavedAt_ < std::chrono::seconds(1))) return;
         image = image_;
         tasks = tasks_;
         names = taskNamesLocked();
+        carried = retainCarried_;
+        fromLinks = linkWrittenTags(config_);
     }
-    std::optional<json> content = retainedContent(*image, tasks, names);  // waits for a cycle of each task: unlocked
+    std::optional<json> content = retainedContent(*image, fromLinks, tasks, names, carried);  // waits for a cycle of each task: unlocked
     std::lock_guard lock(mutex_);
     if (content && open_ && image == image_) writeRetainedLocked(*content, false);  // not after a cold restart meanwhile
 }
 
 void Instance::writeRetainedLocked(json content, bool always) {
     retainSavedAt_ = std::chrono::steady_clock::now();
-    // Compared without the time, which always moves: values that did not change are not written again
+    // Compared without the time, which always moves: values that did not change are not written again, but the
+    // time is, once a minute, so a power cut loses at most a minute of it (hour meters, RETAIN timers)
     std::string text = content.dump(-1, ' ', false, json::error_handler_t::replace);
-    if (text == retainWritten_ && !always) return;
+    if (text == retainWritten_ && !always && retainSavedAt_ - retainFileAt_ < kRetainTimeEvery) return;
     // The PLC's time goes with the values: timers in RETAIN instances go on from it after a power cycle
     content[kPlcTimeKey] = std::chrono::duration_cast<std::chrono::nanoseconds>(retainSavedAt_ - timeOrigin_).count();
     if (auto ok = runtime::writeFileAtomic(dir_ / kRetainFile, content.dump(-1, ' ', false, json::error_handler_t::replace))) {
         retainWritten_ = text;
+        retainFileAt_ = retainSavedAt_;
         retainError_.clear();
     } else if (ok.error() != retainError_) {
         retainError_ = ok.error();
@@ -409,6 +473,7 @@ void Instance::clearRetained() {
     std::error_code ec;
     std::filesystem::remove(dir_ / kRetainFile, ec);
     retainWritten_.clear();
+    retainCarried_ = json::object();
 }
 
 void Instance::openLocked(bool runProgram, const log::Author& by) {
@@ -419,22 +484,25 @@ void Instance::openLocked(bool runProgram, const log::Author& by) {
     // Retentive memory, as it was when the power went: the tags now, before STOP writes the substitute values
     // and before the links send anything; the programs' RETAIN variables once the programs are loaded
     json retained = readRetained(dir_, log_);
+    retainCarried_ = json::object();  // what the file holds for tasks without a program: filled once they are loaded
     // The PLC's time continues from what retentive memory kept (it stands still while the PLC is off), so a
     // timer in a RETAIN instance goes on where it stopped; without retentive memory it starts at 0
     int64_t keptNs = 0;
-    if (auto it = retained.find(kPlcTimeKey); it != retained.end() && it->is_number_integer() && it->get<int64_t>() > 0) {
-        keptNs = it->get<int64_t>();
+    if (auto it = retained.find(kPlcTimeKey); it != retained.end() && it->is_number_integer()) {
+        int64_t ns = it->get<int64_t>();
+        if (ns > 0 && ns < kPlcTimeMax) keptNs = ns;
+        else if (ns != 0) log_.warn("retentive memory: the PLC time in {} ({} ns) is not one it can have; it starts at 0", kRetainFile, ns);
     }
     timeOrigin_ = std::chrono::steady_clock::now() - std::chrono::nanoseconds(keptNs);
     std::vector<std::string> skipped;
-    size_t tagsRestored = retained.contains("tags") ? restoreTags(*image_, retained["tags"], skipped) : 0;
+    size_t tagsRestored = retained.contains("tags") ? restoreTags(*image_, retained["tags"], linkWrittenTags(config_), skipped) : 0;
     commWarnings_.clear();
     programErrors_.clear();
     fault_.reset();
     if (config_.realtime) {
         if (auto locked = runtime::lockMemory(); !locked) {
-            commWarnings_.push_back("real-time mode: memory could not be locked (" + locked.error() + ")");
-            log_.warn("real-time mode: memory could not be locked ({})", locked.error());
+            commWarnings_.push_back("real-time mode: " + locked.error());
+            log_.warn("real-time mode: {}", locked.error());
         }
     }
     // Before the links start: a PLC that powers up in STOP holds its substitute values, like after a STOP, and
@@ -451,12 +519,17 @@ void Instance::openLocked(bool runProgram, const log::Author& by) {
     startLinks(none, true);
     createTasks();
     loadPrograms();
-    size_t varsRestored = retained.contains("variables") ? restoreVariables(tasks_, taskNamesLocked(), retained["variables"], skipped) : 0;
+    size_t varsRestored = retained.contains("variables")
+                              ? restoreVariables(tasks_, taskNamesLocked(), retained["variables"], skipped, retainCarried_) : 0;
     if (tagsRestored || varsRestored || !skipped.empty()) {
         log_.info("retentive memory: {} tag{} and {} variable{} restored", tagsRestored, tagsRestored == 1 ? "" : "s",
                   varsRestored, varsRestored == 1 ? "" : "s");
     }
     if (!skipped.empty()) log_.warn("retentive memory: not restored: {}", someOf(skipped));
+    for (const auto& [task, vars] : retainCarried_.items()) {
+        log_.warn("retentive memory: task '{}' has no program: its {} RETAIN variable{} stay in {} for the program it gets", task,
+                  vars.size(), vars.size() == 1 ? "" : "s", kRetainFile);
+    }
     retainWritten_.clear();  // the next save writes what this configuration keeps; entries of what is gone drop out
     open_ = true;
     if (runProgram) runLocked();
@@ -464,8 +537,9 @@ void Instance::openLocked(bool runProgram, const log::Author& by) {
 
 void Instance::closeLocked(RetiredLinks& retired, bool flush) {
     if (!open_) return;
-    // Retentive memory as it is now, before STOP writes the substitute values
-    if (auto content = retainedContent(*image_, tasks_, taskNamesLocked())) writeRetainedLocked(std::move(*content), true);
+    // Retentive memory as it is now: the tags before STOP writes the substitute values, the variables once the
+    // tasks have stopped (a running task gives a copy of its last cycle, which a slow task makes up to 2 s old)
+    json retainTags = retainedTags(*image_, linkWrittenTags(config_));
     auto start = std::chrono::steady_clock::now();
     auto lap = [&](const char* what) {
         auto now = std::chrono::steady_clock::now();
@@ -478,6 +552,10 @@ void Instance::closeLocked(RetiredLinks& retired, bool flush) {
         for (auto& link : links_) link->requestStop(false);
     }
     haltLocked();
+    for (auto& task : tasks_) task->stop();  // stopped also when it was not RUN: what they hold now is final
+    if (auto vars = retainedVariables(tasks_, taskNamesLocked(), retainCarried_)) {
+        writeRetainedLocked(json{{"tags", std::move(retainTags)}, {"variables", std::move(*vars)}}, true);
+    }
     tasks_.clear();  // tasks and servers reference the image: release them first
     lap("programs");
     // Shutdown: every link sends the substitute values once more (all of them at once, each within its
@@ -548,6 +626,14 @@ std::string Instance::writerConflictLocked(const vm::Image& image, size_t task, 
     // One writer per tag: two writers would overwrite each other in an order nobody chose
     for (const vm::Binding& b : image.bindings) {
         if (b.readOnly) continue;
+        // A program that runs in two tasks is two writers of every tag it writes, whatever the tasks run now
+        for (size_t j = 0; task < config_.tasks.size() && j < config_.tasks.size(); j++) {
+            if (j != task && runtime::ProgramStore::sameName(config_.tasks[j].program, config_.tasks[task].program)) {
+                return std::format("tag '{}' would be written by tasks '{}' and '{}', which both run program '{}'; a tag has one "
+                                   "writer: run the program in one task, or declare the tag VAR_EXTERNAL CONSTANT in it",
+                                   b.tag, config_.tasks[task].name, config_.tasks[j].name, config_.tasks[task].program);
+            }
+        }
         for (size_t j = 0; j < tasks_.size(); j++) {
             if (j == task) continue;
             auto other = tasks_[j]->latestImage();  // a program waiting for its cycle boundary counts too
@@ -859,7 +945,9 @@ ProgramLoad Instance::installLocked(const std::string& program, st::CompileResul
     }
     for (size_t i : targets) {
         const TaskConfig& tc = config_.tasks[i];
+        bool first = !tasks_[i]->image();
         runtime::Task::LoadOutcome r = tasks_[i]->load(out.compiled.image, program);
+        if (first) restoreCarriedLocked(i, tc.name);
         out.reset.insert(out.reset.end(), r.reset.begin(), r.reset.end());
         out.replaced = out.replaced || r.replaced;
         programErrors_.erase(tc.name);
@@ -867,7 +955,7 @@ ProgramLoad Instance::installLocked(const std::string& program, st::CompileResul
         // in FAULT, where RUN restarts every task
         if (running_ && !fault_ && !image_->faulted() && tc.enabled &&
             !tasks_[i]->running() && !tasks_[i]->stats().fault) {
-            tasks_[i]->start();
+            startTaskLocked(i);
         }
         // The audit trail of deployments
         log_.info("task '{}' runs program '{}' ({}{})", tc.name, program, r.replaced ? "online change" : "loaded",
@@ -908,7 +996,19 @@ void Instance::loadPrograms() {
                 }
                 continue;
             }
-            // It no longer compiles (tags changed while the PLC was off, another compiler): the saved files then
+            // It no longer compiles (tags changed while the PLC was off, another compiler), or it compiles but the tasks
+            // refuse it (two writers of a tag: installLocked said why). The saved files are not run in its place: they
+            // may be a draft nobody downloaded. The tasks wait for a download
+            for (const TaskConfig& t : config_.tasks) {
+                if (!runtime::ProgramStore::sameName(t.program, name) || load.compiled.ok) continue;
+                auto it = programErrors_.find(t.name);
+                std::string why = it == programErrors_.end() ? "" : it->second;
+                if (auto colon = why.find(": "); colon != std::string::npos) why = why.substr(colon + 2);
+                programErrors_[t.name] = std::format("the version of '{}' downloaded last no longer compiles{}{}; the task runs "
+                                                     "nothing until the program is downloaded again", name, why.empty() ? "" : ": ", why);
+            }
+            warnTasks();
+            continue;
         }
         if (!saved) {
             for (const TaskConfig& t : config_.tasks) {
@@ -1137,7 +1237,6 @@ void Instance::runLocked(const log::Author& by) {
         }
         image_->clearFault();
     }
-    image_->leaveSafeState();
     std::vector<uint64_t> cyclesBefore(tasks_.size());
     for (size_t i = 0; i < tasks_.size(); i++) cyclesBefore[i] = tasks_[i]->stats().cycles;
     std::vector<std::pair<std::shared_ptr<runtime::Task>, uint64_t>> firstCycles;
@@ -1146,9 +1245,19 @@ void Instance::runLocked(const log::Author& by) {
         tasks_[i]->start();
         if (tasks_[i]->running()) firstCycles.push_back({tasks_[i], cyclesBefore[i]});
     }
-    // The links send the outputs once every task that runs has completed a cycle: before that the tags
-    // hold what the programs have not computed yet (zeros at power-up)
-    outputs_->run(std::move(firstCycles));
+    if (firstCycles.empty()) {
+        // RUN, but no task has a program to run (none compiles, none exists, every task is disabled): nothing
+        // computes the outputs, so they keep their substitute values, as in STOP, until a program loads
+        writeSubstituteValues();
+        idleRun_ = true;
+    } else {
+        // The links send the outputs once every task that runs has completed a cycle: before that the tags
+        // hold what the programs have not computed yet (zeros at power-up)
+        image_->leaveSafeState();
+        substituteUnwrittenLocked();
+        outputs_->run(std::move(firstCycles));
+        idleRun_ = false;
+    }
     running_ = true;
     if (modbus_) modbus_->setIdentity(identity());
     log_.event(log::Level::Info, "mode", by, "RUN");
@@ -1160,10 +1269,54 @@ void Instance::haltLocked(const log::Author& by) {
     log_.event(log::Level::Info, "mode", by, "STOP");
 }
 
+void Instance::restoreCarriedLocked(size_t i, const std::string& task) {
+    auto kept = retainCarried_.find(task);
+    if (kept == retainCarried_.end()) return;
+    // The task had no program since power-up: its RETAIN variables get what retentive memory kept for it, as they
+    // would have at power-up (the task is not running yet); what the program does not declare is dropped
+    json stored = {{task, *kept}};
+    retainCarried_.erase(kept);
+    std::vector<std::string> skipped;
+    json none;
+    size_t n = restoreVariables({tasks_[i]}, {task}, stored, skipped, none);
+    log_.info("retentive memory: task '{}': {} variable{} restored", task, n, n == 1 ? "" : "s");
+    if (!skipped.empty()) log_.warn("retentive memory: not restored: {}", someOf(skipped));
+}
+
+void Instance::substituteUnwrittenLocked() {
+    // A tag with a substitute value that no running program writes, and that nothing has written since power-up (a
+    // task whose program did not load, say): its substitute value, not the 0 of a fresh image, is what goes out
+    std::set<std::string> written = linkWrittenTags(config_);
+    for (const auto& task : tasks_) {
+        if (!task->running()) continue;
+        if (auto program = task->image()) {
+            for (const vm::Binding& b : program->bindings) {
+                if (!b.readOnly) written.insert(b.tag);
+            }
+        }
+    }
+    for (const TagDef& t : image_->tags()) {
+        if (!t.substitute || written.count(t.name) || image_->lastOrigin(t.area, t.address) != Origin::None) continue;
+        if (auto ok = image_->writeTag(t, *t.substitute, Origin::Substitute); !ok) log_.warn("tag '{}': {}", t.name, ok.error());
+    }
+}
+
+void Instance::startTaskLocked(size_t i) {
+    uint64_t cycles = tasks_[i]->stats().cycles;
+    tasks_[i]->start();
+    if (idleRun_ && tasks_[i]->running()) {
+        // The first program of a RUN that had none: its outputs go out after its first cycle, as at RUN
+        image_->leaveSafeState();
+        outputs_->run({{tasks_[i], cycles}});
+        idleRun_ = false;
+    }
+}
+
 void Instance::stopProgramsLocked() {
     for (auto& task : tasks_) task->stop();
     writeSubstituteValues();
     running_ = false;
+    idleRun_ = false;
     if (modbus_) modbus_->setIdentity(identity());
 }
 
@@ -1396,7 +1549,9 @@ std::expected<void, std::string> Instance::reconfigure(const PlcConfig& next, co
             programErrors_[tc.name] = std::format("program '{}' does not exist yet", tc.program);
             continue;
         }
+        bool first = !tasks_[i]->image();
         runtime::Task::LoadOutcome r = tasks_[i]->load(plan.image, program);
+        if (first) restoreCarriedLocked(i, tc.name);
         programErrors_.erase(tc.name);
         log_.info("task '{}' runs program '{}' ({})", tc.name, program, r.replaced ? "switched" : "loaded");
         if (!loaded_.count(program)) loaded_[program] = {plan.files, attempts_.count(program) ? attempts_[program] : st::CompileResult{}};
@@ -1407,7 +1562,13 @@ std::expected<void, std::string> Instance::reconfigure(const PlcConfig& next, co
     if (running_ && !fault_) {
         for (size_t i = 0; i < next.tasks.size(); i++) {
             const TaskConfig& tc = next.tasks[i];
-            if (tc.enabled && !tasks_[i]->running()) tasks_[i]->start();
+            if (tc.enabled && !tasks_[i]->running()) startTaskLocked(i);
+        }
+        // Every task disabled or removed, or left without a program: nothing computes the outputs any more, so they
+        // get their substitute values, as at a RUN without a program
+        if (!idleRun_ && std::ranges::none_of(tasks_, [](const auto& t) { return t->running(); })) {
+            writeSubstituteValues();
+            idleRun_ = true;
         }
     }
     return {};
@@ -1452,6 +1613,10 @@ std::map<std::string, std::string> Instance::programErrors() const {
 std::vector<std::string> Instance::warnings() const {
     std::lock_guard lock(mutex_);
     std::vector<std::string> out = commWarnings_;
+    if (config_.realtime && std::ranges::none_of(config_.tasks, [](const TaskConfig& t) { return t.enabled && t.priority > 0; })) {
+        out.push_back("real-time mode is on, but no task has a priority: every task runs with normal scheduling; "
+                      "give the tasks that must keep their cycle a priority (1-98)");
+    }
     for (const auto& [task, error] : programErrors_) out.push_back(std::format("task '{}': {}", task, error));
     // A task without a program does nothing, whatever the PLC's state says: always a warning
     for (size_t i = 0; open_ && i < tasks_.size() && i < config_.tasks.size(); i++) {

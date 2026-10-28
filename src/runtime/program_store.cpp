@@ -6,7 +6,15 @@
 #include <format>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <sstream>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace simpleplc::runtime {
 namespace fs = std::filesystem;
@@ -71,17 +79,44 @@ std::expected<void, std::string> writeFileAtomic(const fs::path& path, std::stri
     fs::create_directories(path.parent_path(), ec);
     fs::path temp = path;
     temp += ".tmp";
+#ifdef _WIN32
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return std::unexpected(std::format("cannot write {}", temp.string()));
         out.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!out) return std::unexpected(std::format("cannot write {}", temp.string()));
     }
+#else
+    // On the medium before it takes the old file's place, and the rename too: after a power cut the file is the
+    // old one or the new one, never empty (filesystems without ext4's rename heuristic: XFS, f2fs, ...)
+    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return std::unexpected(std::format("cannot write {}: {}", temp.string(), std::strerror(errno)));
+    auto failed = [&](const char* what) {
+        std::string error = std::format("cannot {} {}: {}", what, temp.string(), std::strerror(errno));
+        ::close(fd);
+        fs::remove(temp, ec);
+        return std::unexpected(error);
+    };
+    for (size_t done = 0; done < content.size();) {
+        ssize_t n = ::write(fd, content.data() + done, content.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return failed("write");
+        done += static_cast<size_t>(n);
+    }
+    if (::fsync(fd) != 0) return failed("write");
+    ::close(fd);
+#endif
     fs::rename(temp, path, ec);
     if (ec) {
         fs::remove(temp, ec);
         return std::unexpected(std::format("cannot replace {}: {}", path.string(), ec.message()));
     }
+#ifndef _WIN32
+    if (int dir = ::open(path.parent_path().empty() ? "." : path.parent_path().c_str(), O_RDONLY | O_CLOEXEC); dir >= 0) {
+        (void)::fsync(dir);
+        ::close(dir);
+    }
+#endif
     return {};
 }
 
@@ -93,9 +128,29 @@ std::expected<std::string, std::string> readFile(const fs::path& path) {
     return content.str();
 }
 
+namespace {
+
+/// The lock of a directory, shared by every store on it (the Engine's and the PLC's): two saves of one file
+/// share its temporary file, and a template must not replace a program saved at the same moment
+std::shared_ptr<std::mutex> lockOf(const fs::path& dir) {
+    static std::mutex registryMutex;
+    static std::map<fs::path, std::weak_ptr<std::mutex>> registry;
+    std::error_code ec;
+    fs::path key = fs::weakly_canonical(fs::absolute(dir, ec), ec);
+    std::lock_guard lock(registryMutex);
+    std::erase_if(registry, [](const auto& entry) { return entry.second.expired(); });
+    if (auto existing = registry[key].lock()) return existing;
+    auto fresh = std::make_shared<std::mutex>();
+    registry[key] = fresh;
+    return fresh;
+}
+
+}  // namespace
+
 ProgramStore::ProgramStore(fs::path dir) : dir_(std::move(dir)) {
     std::error_code ec;
     fs::create_directories(dir_, ec);
+    mutex_ = lockOf(dir_);
 }
 
 bool ProgramStore::isValidName(std::string_view name) {
@@ -112,7 +167,7 @@ bool ProgramStore::sameName(std::string_view a, std::string_view b) {
 }
 
 std::string ProgramStore::canonical(std::string_view name) const {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     return canonicalLocked(name);
 }
 
@@ -134,7 +189,7 @@ fs::path ProgramStore::pathOf(std::string_view name) const {
 }
 
 std::vector<ProgramInfo> ProgramStore::list() const {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::vector<ProgramInfo> out;
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir_, ec)) {
@@ -149,14 +204,14 @@ std::vector<ProgramInfo> ProgramStore::list() const {
 
 bool ProgramStore::exists(std::string_view name) const {
     if (!isValidName(name)) return false;
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::error_code ec;
     return fs::is_regular_file(pathOf(canonicalLocked(name)), ec);
 }
 
 std::expected<std::string, std::string> ProgramStore::read(std::string_view name) const {
     if (!isValidName(name)) return std::unexpected(std::format("invalid program name '{}'", name));
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     fs::path path = pathOf(canonicalLocked(name));
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) {
@@ -198,7 +253,7 @@ std::expected<void, std::string> ProgramStore::write(std::string_view requested,
     if (source.size() > kMaxSourceBytes) {
         return std::unexpected(std::format("program is larger than {} KB", kMaxSourceBytes / 1024));
     }
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::string name = canonicalLocked(requested);
     fs::path path = pathOf(name);
     std::error_code ec;
@@ -229,7 +284,7 @@ std::expected<void, std::string> ProgramStore::write(std::string_view requested,
 
 std::expected<void, std::string> ProgramStore::remove(std::string_view requested) {
     if (!isValidName(requested)) return std::unexpected(std::format("invalid program name '{}'", requested));
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::string name = canonicalLocked(requested);
     fs::path path = pathOf(name);
     std::error_code ec;
@@ -249,7 +304,7 @@ std::expected<void, std::string> ProgramStore::markDeployed(std::string_view req
     for (const StoredFile& f : files) {
         if (!isValidName(f.name)) return std::unexpected(std::format("invalid program name '{}'", f.name));
     }
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::string name = canonicalLocked(requested);
     fs::path base = dir_ / ".deployed";
     fs::path target = base / name;
@@ -287,7 +342,7 @@ std::expected<void, std::string> ProgramStore::markDeployed(std::string_view req
 
 std::optional<DeployedSet> ProgramStore::deployed(std::string_view requested) const {
     if (!isValidName(requested)) return std::nullopt;
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::string name = canonicalLocked(requested);
     fs::path base = dir_ / ".deployed";
     // .old: the previous set, when a restart came between the two renames of markDeployed
@@ -315,14 +370,14 @@ std::optional<DeployedSet> ProgramStore::deployed(std::string_view requested) co
 }
 
 void ProgramStore::clearDeployed() {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::error_code ec;
     fs::remove_all(dir_ / ".deployed", ec);
 }
 
 std::expected<void, std::string> ProgramStore::retire(std::string_view requested) {
     if (!isValidName(requested)) return std::unexpected(std::format("invalid program name '{}'", requested));
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::string name = canonicalLocked(requested);
     fs::path path = pathOf(name);
     auto content = readFile(path);
@@ -338,7 +393,7 @@ std::expected<void, std::string> ProgramStore::retire(std::string_view requested
 std::vector<ProgramVersion> ProgramStore::history(std::string_view requested) const {
     std::vector<ProgramVersion> out;
     if (!isValidName(requested)) return out;
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir_ / ".history" / canonicalLocked(requested), ec)) {
         if (entry.path().extension() != ".st") continue;
@@ -356,7 +411,7 @@ std::expected<std::string, std::string> ProgramStore::readVersion(std::string_vi
     if (!isValidName(requested) || !validId) {
         return std::unexpected(std::format("version '{}' of '{}' does not exist", id, requested));
     }
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(*mutex_);
     fs::path path = dir_ / ".history" / canonicalLocked(requested) / (std::string(id) + ".st");
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) {

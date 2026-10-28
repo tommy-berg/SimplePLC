@@ -8,6 +8,7 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 
 #include "st/sema.h"
@@ -34,7 +35,9 @@ TypeKind scalarKind(const Type* t) {
 uint32_t elementStride(const Type* el) { return alignUp(el->size, std::max<uint32_t>(el->align, 1)); }
 
 /// The full definition of a type, independent of its name: two types with the same signature
-/// hold the same values in the same bytes (online change keeps an opaque array only then).
+/// hold the same values in the same bytes (online change keeps an opaque array only then). Sizes and
+/// strides are written out, so the signature alone describes the layout (vm/transfer.h reads it back
+/// for retentive memory).
 std::string typeSignature(const Type* t) {
     std::string range;
     for (const Type* r = t; r; r = r->rangeBase) {
@@ -49,22 +52,23 @@ std::string typeSignature(const Type* t) {
         case TypeKind::Array: {
             s = "ARRAY[";
             for (size_t i = 0; i < b->dims.size(); i++) s += std::format("{}{}..{}", i ? "," : "", b->dims[i].low, b->dims[i].high);
-            s += "] OF " + typeSignature(b->element);
+            s += std::format("]*{} OF ", elementStride(b->element)) + typeSignature(b->element);
             break;
         }
         case TypeKind::Struct: {
-            s = "STRUCT(";
+            s = std::format("STRUCT/{}(", b->size);
             for (const Field& f : b->fields) s += std::format("{}:{}@{};", f.upper, typeSignature(f.type), f.offset);
             s += ")";
             break;
         }
         case TypeKind::FunctionBlock: {
-            s = std::format("{}(", b->pou ? b->pou->upper : b->name);
+            s = std::format("{}/{}(", b->pou ? b->pou->upper : b->name, b->size);
             if (b->pou) {
                 for (const Symbol& sym : b->pou->symbols) {
                     if (sym.storage != Storage::Self) continue;
-                    s += std::format("{}:{}@{}{};", sym.upper, sym.kind == SymKind::InOut ? "REF" : typeSignature(sym.type),
-                                     sym.offset, sym.retain ? "R" : "");
+                    s += std::format("{}:{}@{}{}{}{}{};", sym.upper, sym.kind == SymKind::InOut ? "REF" : typeSignature(sym.type),
+                                     sym.offset, sym.retain ? "R" : "", sym.constant ? "C" : "",
+                                     sym.kind == SymKind::Input ? "I" : "", sym.kind == SymKind::Output ? "O" : "");
                 }
             }
             s += ")";
@@ -223,8 +227,29 @@ public:
         uint64_t stack = alignUp(static_cast<uint32_t>(std::max<uint64_t>(stackOf(p_.main), 16)), 16);
         uint64_t block = img_.stackOffset + stack;
         if (block > (16u << 20)) {
-            d_.error("E_LIMIT", p_.main->ast->loc,
-                     std::format("the program needs {} bytes of memory; the limit is 16 MB", block));
+            // The copies calls with ENO keep (in-out arguments, outputs, the block's instance) are part of
+            // the stack: say how much, so the program can do without them
+            std::map<PouInfo*, uint64_t> copiesOf;
+            std::function<uint64_t(PouInfo*)> copies = [&](PouInfo* pou) -> uint64_t {
+                auto it = copiesOf.find(pou);
+                if (it != copiesOf.end()) return it->second;
+                uint64_t deepest = 0;
+                for (PouInfo* c : calls_[pou]) deepest = std::max(deepest, copies(c));
+                auto own = pouSnap_.find(pou);
+                return copiesOf[pou] = (own == pouSnap_.end() ? 0 : own->second) + deepest;
+            };
+            uint64_t eno = std::min(copies(p_.main), stack);
+            if (eno > 0) {
+                d_.error("E_LIMIT", p_.main->ast->loc,
+                         std::format("the program needs {} bytes of memory, up to {} of them for the copies that calls with "
+                                     "ENO keep to undo their in-out arguments and outputs after a caught fault (the largest, "
+                                     "{} bytes, at line {}); the limit is 16 MB",
+                                     block, eno, largestCopy_, largestCopyLine_),
+                         "connect ENO only to calls whose in-out arguments are small, or check the values with IF before the call");
+            } else {
+                d_.error("E_LIMIT", p_.main->ast->loc,
+                         std::format("the program needs {} bytes of memory; the limit is 16 MB", block));
+            }
             return false;
         }
         img_.stackSize = static_cast<uint32_t>(stack);
@@ -242,6 +267,8 @@ public:
             vb.readOnly = index >= stored_.size() || !stored_[index];
             img_.bindings.push_back(vb);
         }
+        img_.root = nodeOf(p_.main->instanceType);
+        chooseArrayEntries();
         addVars(p_.main->upper, p_.main->instanceType, img_.instanceOffset, 0);
         for (const TagBinding& b : p_.bindings) {
             vm::VarEntry v;
@@ -267,10 +294,145 @@ private:
 
     // ── Variable table ──
 
-    void addVars(const std::string& path, const Type* t, uint32_t offset, uint8_t flags) {
-        if (img_.vars.size() > 20000) return;
+    /// An array of more elements than this, or one that would list more entries than arrayEntries_
+    /// (an array of arrays, structures or blocks), is listed as one opaque entry.
+    static constexpr uint64_t kMaxArrayElements = 1024;
+    static constexpr uint64_t kMaxArrayEntries = 16384;
+    /// The table holds at most this many entries: past it, larger arrays are listed as one entry
+    /// (arrayEntries_ lowered), and a program that cannot be made to fit is refused (E_LIMIT), never cut short.
+    static constexpr size_t kMaxVarEntries = 200000;
+
+    /// The largest number of entries an array may list (at most kMaxArrayEntries) for the whole table
+    /// to fit kMaxVarEntries: the largest arrays become one entry first.
+    void chooseArrayEntries() {
+        auto total = [&](uint64_t limit) {
+            arrayEntries_ = limit;
+            entries_.clear();
+            return entriesOf(p_.main->instanceType) + p_.bindings.size();
+        };
+        if (total(kMaxArrayEntries) <= kMaxVarEntries) return;
+        uint64_t low = 1, high = kMaxArrayEntries;  // total(high) is too many
+        if (total(low) > kMaxVarEntries) return;      // even so it does not fit: refused while listing
+        while (high - low > 1) {
+            uint64_t mid = (low + high) / 2;
+            (total(mid) <= kMaxVarEntries ? low : high) = mid;
+        }
+        total(low);
+    }
+
+    /// How many entries `t` takes in the variable table (large arrays count as one).
+    uint64_t entriesOf(const Type* t) {
         const Type* b = baseOf(t);
+        auto known = entries_.find(b);
+        if (known != entries_.end()) return known->second;
+        uint64_t n = 1;
         if (b->kind == TypeKind::FunctionBlock) {
+            n = 0;
+            for (const Symbol& sym : b->pou->symbols) {
+                if (sym.storage == Storage::Self && sym.kind != SymKind::InOut) n += entriesOf(sym.type);
+            }
+        } else if (b->kind == TypeKind::Struct) {
+            n = 0;
+            for (const Field& f : b->fields) n += entriesOf(f.type);
+        } else if (b->kind == TypeKind::Array) {
+            uint64_t count = 1;
+            for (const ArrayDim& d : b->dims) count *= d.count();
+            uint64_t each = entriesOf(b->element);
+            n = count > kMaxArrayElements || (each != 0 && count > arrayEntries_ / each) ? 1 : count * each;
+        }
+        entries_[b] = n;
+        return n;
+    }
+
+    /// The layout of `t` in the image's type nodes (once per type; parts first).
+    uint32_t nodeOf(const Type* t) {
+        auto known = nodes_.find(t);
+        if (known != nodes_.end()) return known->second;
+        const Type* b = baseOf(t);
+        vm::TypeNode n;
+        n.size = t->size;
+        n.sig = typeSignature(t);
+        switch (b->kind) {
+            case TypeKind::Array:
+                n.kind = vm::TypeNode::Kind::Array;
+                n.dims = b->dims;
+                n.element = nodeOf(b->element);
+                n.stride = elementStride(b->element);
+                n.constants = img_.types[n.element].constants;
+                break;
+            case TypeKind::Struct:
+                n.kind = vm::TypeNode::Kind::Struct;
+                for (const Field& f : b->fields) {
+                    uint32_t node = nodeOf(f.type);
+                    n.constants = n.constants || img_.types[node].constants;
+                    n.members.push_back({f.upper, node, f.offset, 0});
+                }
+                break;
+            case TypeKind::FunctionBlock:
+                n.kind = vm::TypeNode::Kind::Block;
+                n.block = b->pou->upper;
+                for (const Symbol& sym : b->pou->symbols) {
+                    if (sym.storage != Storage::Self || sym.kind == SymKind::InOut) continue;
+                    uint8_t flags = static_cast<uint8_t>((sym.retain ? vm::kVarRetain : 0) | (sym.constant ? vm::kVarConstant : 0) |
+                                                         (sym.kind == SymKind::Input ? vm::kVarInput : 0) |
+                                                         (sym.kind == SymKind::Output ? vm::kVarOutput : 0));
+                    uint32_t node = nodeOf(sym.type);
+                    n.constants = n.constants || sym.constant || img_.types[node].constants;
+                    n.members.push_back({sym.upper, node, sym.offset, flags});
+                }
+                break;
+            default:
+                n.kind = vm::TypeNode::Kind::Scalar;
+                n.scalar = static_cast<uint8_t>(scalarKind(t));
+                n.typeName = b->kind == TypeKind::Enum ? b->name : t->name;
+                for (const Type* r = t; r; r = r->rangeBase) {
+                    if (r->hasRange) {
+                        n.hasRange = true;
+                        n.low = r->rangeLow;
+                        n.high = r->rangeHigh;
+                        break;
+                    }
+                }
+                if (b->kind == TypeKind::Enum) {
+                    for (const EnumConstant& c : b->enumValues) n.enumValues.push_back({c.value, c.upper});
+                    // Also for an enumeration only used inside arrays listed as one entry: a leaf found there
+                    // (vm::leafAt) shows and takes its values by name
+                    bool listed = false;
+                    for (const vm::EnumInfo& e : img_.enums) listed = listed || e.name == b->name;
+                    if (!listed) {
+                        vm::EnumInfo e;
+                        e.name = b->name;
+                        for (const EnumConstant& c : b->enumValues) e.values.push_back({c.value, c.spelled});
+                        img_.enums.push_back(std::move(e));
+                    }
+                }
+                break;
+        }
+        uint32_t index = static_cast<uint32_t>(img_.types.size());
+        img_.types.push_back(std::move(n));
+        nodes_[t] = index;
+        return index;
+    }
+
+    /// Lists the variables of `t` at `path`. `blocks`: the types of the function block instances the
+    /// variable is in, outermost first; with an opaque array's definition it is the variable's type
+    /// signature, so an online change keeps the bytes only for the same definition in the same blocks
+    /// (a TON replaced by a TOF starts afresh).
+    void addVars(const std::string& path, const Type* t, uint32_t offset, uint8_t flags, const std::string& blocks = {}) {
+        if (img_.vars.size() >= kMaxVarEntries) {
+            if (!tooManyVars_) {
+                tooManyVars_ = true;
+                d_.error("E_LIMIT", p_.main->ast->loc,
+                         std::format("the program has more than {} variables outside arrays to list for monitoring, retentive "
+                                     "memory and online change", kMaxVarEntries),
+                         "put many values of one kind into arrays: an array can be listed as one entry");
+            }
+            return;
+        }
+        const Type* b = baseOf(t);
+        auto signature = [&](std::string sig) { return blocks.empty() ? sig : std::format("{} IN {}", sig, blocks); };
+        if (b->kind == TypeKind::FunctionBlock) {
+            std::string inner = blocks.empty() ? b->pou->upper : blocks + "." + b->pou->upper;
             for (const Symbol& s : b->pou->symbols) {
                 if (s.storage != Storage::Self || s.kind == SymKind::InOut) continue;
                 uint8_t f = flags;
@@ -278,18 +440,18 @@ private:
                 if (s.constant) f |= vm::kVarConstant;
                 if (s.kind == SymKind::Input) f |= vm::kVarInput;
                 if (s.kind == SymKind::Output) f |= vm::kVarOutput;
-                addVars(path + "." + s.upper, s.type, offset + s.offset, f);
+                addVars(path + "." + s.upper, s.type, offset + s.offset, f, inner);
             }
             return;
         }
         if (b->kind == TypeKind::Struct) {
-            for (const Field& f : b->fields) addVars(path + "." + f.upper, f.type, offset + f.offset, flags);
+            for (const Field& f : b->fields) addVars(path + "." + f.upper, f.type, offset + f.offset, flags, blocks);
             return;
         }
         if (b->kind == TypeKind::Array) {
             uint64_t count = 1;
             for (const ArrayDim& d : b->dims) count *= d.count();
-            if (count > 1024) {
+            if (entriesOf(t) == 1 && count * std::max<uint64_t>(entriesOf(b->element), 1) > 1) {
                 vm::VarEntry v;
                 v.path = path;
                 v.typeName = t->name;
@@ -297,7 +459,7 @@ private:
                 v.offset = offset;
                 v.size = t->size;
                 v.flags = flags;
-                v.typeSig = typeSignature(t);
+                v.typeSig = signature(typeSignature(t));
                 img_.vars.push_back(v);
                 return;
             }
@@ -307,7 +469,7 @@ private:
             for (uint64_t i = 0; i < count; i++) {
                 std::string p = path + "[";
                 for (size_t k = 0; k < idx.size(); k++) p += std::format("{}{}", k ? "," : "", idx[k]);
-                addVars(p + "]", b->element, offset + static_cast<uint32_t>(i) * stride, flags);
+                addVars(p + "]", b->element, offset + static_cast<uint32_t>(i) * stride, flags, blocks);
                 for (size_t k = idx.size(); k-- > 0;) {
                     if (++idx[k] <= b->dims[k].high) break;
                     idx[k] = b->dims[k].low;
@@ -340,6 +502,7 @@ private:
                 break;
             }
         }
+        if (!blocks.empty()) v.typeSig = signature("");
         img_.vars.push_back(v);
     }
 
@@ -434,6 +597,7 @@ private:
         e.instanceSize = pou.kind == PouKind::Function ? 0 : pou.instanceSize;
         e.codeBegin = pc();
         pou_ = &pou;
+        snapLive_ = 0;
         frameBase_ = pou.frameSize;
         frameTop_ = frameBase_;
         frameMax_ = frameBase_;
@@ -472,8 +636,10 @@ private:
         for (StmtPtr& s : list) {
             if (!s) continue;
             uint32_t mark = frameTop_;
+            uint64_t snapMark = snapLive_;
             genStmt(*s);
             frameTop_ = mark;
+            snapLive_ = snapMark;
         }
     }
 
@@ -776,7 +942,11 @@ private:
 
     void storeBit(BitAccess& b, uint32_t bit) {
         if (!isTemp(bit)) bit = copyToTemp(bit, b.type);
-        Place p = placeOf(*b.base);
+        storeBitAt(placeOf(*b.base), b, bit);
+    }
+
+    /// Sets bit `b.bit` of the bit string at `p` to `bit` (a temporary).
+    void storeBitAt(const Place& p, BitAccess& b, uint32_t bit) {
         TypeKind k = scalarKind(b.base->type);
         if (!p.indirect) {
             emit(Op::SetBit, k, p.op, bit, 0, static_cast<uint32_t>(b.bit));
@@ -912,7 +1082,8 @@ private:
             return t;
         }
         if (fk == tk) return v;
-        emit(Op::Conv, fk, t, v, 0, static_cast<uint32_t>(tk), c.truncate ? vm::kConvTruncate : 0);
+        emit(Op::Conv, fk, t, v, 0, static_cast<uint32_t>(tk),
+             static_cast<uint8_t>((c.truncate ? vm::kConvTruncate : 0) | (c.saturate ? vm::kConvSaturate : 0)));
         return t;
     }
 
@@ -954,41 +1125,207 @@ private:
         return t;
     }
 
+    // ── ENO regions ──
+    //
+    // A call with ENO connected is a region: a fault anywhere inside it (its EN, its arguments, the
+    // call, storing its outputs) is caught, and what the region changed is put back: the called
+    // block's instance, every in-out actual and `=>` target written inside it (also those of the
+    // calls in its arguments), and the tag mirrors. Each such place is copied just before it can
+    // change; a flag says the copy was taken, so the handler puts back only those, latest first.
+
+    /// A place that is the same bytes wherever it is named in one statement: a variable, or one reached
+    /// through an in-out parameter's own reference (not one computed with a run-time index).
+    struct PlaceKey {
+        uint32_t op = 0, offset = 0, size = 0;
+        bool indirect = false;
+        bool operator==(const PlaceKey&) const = default;
+    };
+    struct Undo {
+        uint32_t flag, ref, snap, size;
+        std::optional<PlaceKey> key;
+        uint32_t scope;  // where the copy was taken: it has run wherever that scope is still open
+    };
+    std::vector<std::vector<Undo>> regions_;  // the open regions, innermost last
+    uint32_t flagNext_ = 0, flagEnd_ = 0;     // the outermost region's flags, one byte each
+    // Code a run may skip (a region after a caught fault, the arguments and call after EN = FALSE) is a
+    // scope of its own: a copy taken in a scope that is still open has certainly been taken
+    std::vector<uint32_t> scopes_{0};
+    uint32_t nextScope_ = 1;
+    void openScope() { scopes_.push_back(nextScope_++); }
+    void closeScope() { scopes_.pop_back(); }
+    bool scopeOpen(uint32_t scope) const { return std::find(scopes_.begin(), scopes_.end(), scope) != scopes_.end(); }
+    // Bytes of ENO copies, for the memory limit's message
+    uint64_t snapLive_ = 0;
+    std::map<const PouInfo*, uint64_t> pouSnap_;  // the most copy bytes live at once in each POU's frame
+    uint32_t largestCopy_ = 0;
+    uint32_t largestCopyLine_ = 0;
+    static constexpr uint32_t kNoRef = UINT32_MAX;
+    uint32_t regionMark_ = 0;  // see regionTemps
+    uint64_t regionSnap_ = 0;
+
+    std::optional<PlaceKey> keyOf(const Place& p, uint32_t size) const {
+        if (isTemp(p.op)) return std::nullopt;  // a run-time index's reference, or not a variable
+        return PlaceKey{p.op, p.indirect ? p.offset : 0, size, p.indirect};
+    }
+
+    /// An upper bound of the places a region around `e` may copy (noteUndo calls inside it).
+    static uint64_t countUndos(const Expr& e) {
+        switch (e.kind) {
+            case ExprKind::Call: {
+                const auto& c = e.as<Call>();
+                uint64_t n = 2;  // a block's instance; the ENO target
+                for (size_t i = 0; i < c.args.size(); i++) {
+                    n += 1;  // an in-out actual or a `=>` target
+                    if (c.args[i].value) n += countUndos(*c.args[i].value);
+                }
+                return n + (c.callee ? countUndos(*c.callee) : 0);
+            }
+            case ExprKind::Member: return countUndos(*e.as<Member>().base);
+            case ExprKind::BitAccess: return countUndos(*e.as<BitAccess>().base);
+            case ExprKind::Index: {
+                uint64_t n = countUndos(*e.as<Index>().base);
+                for (const ExprPtr& i : e.as<Index>().indexes) n += countUndos(*i);
+                return n;
+            }
+            case ExprKind::Unary: return countUndos(*e.as<Unary>().operand);
+            case ExprKind::Binary: return countUndos(*e.as<Binary>().lhs) + countUndos(*e.as<Binary>().rhs);
+            case ExprKind::Convert: return countUndos(*e.as<ast::Convert>().operand);
+            default: return 0;
+        }
+    }
+
+    /// Opens the region of call `c` (its Try follows); the outermost one clears the flags of every copy
+    /// inside it.
+    void openRegion(Call& c) {
+        if (regions_.empty()) {
+            uint64_t n = countUndos(c);
+            uint32_t base = temp(static_cast<uint32_t>(n), 1);
+            flagNext_ = base;
+            flagEnd_ = base + static_cast<uint32_t>(n);
+            if (n > 0) emit(Op::Zero, TypeKind::Void, base, 0, 0, static_cast<uint32_t>(n));
+        }
+        regions_.emplace_back();
+        openScope();
+    }
+    /// After the region's ENO temporary: what the outermost region allocates past this point (its copies
+    /// above all) is dead once it is closed, and the rest of the statement reuses the space.
+    void regionTemps() {
+        if (regions_.size() == 1) {
+            regionMark_ = frameTop_;
+            regionSnap_ = snapLive_;
+        }
+    }
+    void closeRegion() {
+        closeScope();
+        regions_.pop_back();
+        if (regions_.empty()) {
+            frameTop_ = regionMark_;
+            snapLive_ = regionSnap_;
+        }
+    }
+
+    /// Copies the `size` bytes of place `p` (at reference `ref`, or kNoRef to take it here) before the
+    /// code that follows can change them, for every open region (nothing outside a region). A place a
+    /// region has already copied is not copied again: its first copy holds the bytes from before the call.
+    void noteUndo(const Place& p, uint32_t ref, uint32_t size) {
+        if (regions_.empty() || size == 0) return;
+        std::optional<PlaceKey> key = keyOf(p, size);
+        auto copied = [&](const std::vector<Undo>& region) {
+            if (!key) return false;
+            for (const Undo& u : region) {
+                if (u.key && *u.key == *key && scopeOpen(u.scope)) return true;
+            }
+            return false;
+        };
+        if (copied(regions_.back())) return;  // and so has every region around it
+        if (flagNext_ >= flagEnd_) {
+            d_.error("E_LIMIT", pou_->ast->loc, "internal: an ENO region copies more places than counted");
+            return;
+        }
+        if (ref == kNoRef) ref = refOf(p);
+        uint32_t flag = flagNext_++;
+        uint32_t snap = temp(size, 8);
+        snapLive_ += size;
+        pouSnap_[pou_] = std::max(pouSnap_[pou_], snapLive_);
+        if (size > largestCopy_) {
+            largestCopy_ = size;
+            largestCopyLine_ = img_.lines.empty() ? 0 : img_.lines.back().line;
+        }
+        emit(Op::Load, TypeKind::Void, snap, ref, 0, size);
+        emit(Op::Mov, TypeKind::Void, flag, constBool(true), 0, 1);
+        for (std::vector<Undo>& r : regions_) {
+            if (!copied(r)) r.push_back({flag, ref, snap, size, key, scopes_.back()});
+        }
+    }
+
+    /// In a region's handler: puts back the copied places, the latest copy first.
+    void undoRegion(const std::vector<Undo>& undos) {
+        for (auto it = undos.rbegin(); it != undos.rend(); ++it) {
+            Label skip;
+            jumpTo(Op::Jz, skip, it->flag);
+            emit(Op::Store, TypeKind::Void, it->ref, it->snap, 0, it->size);
+            place(skip);
+        }
+    }
+
+    /// Stores `v` (of type `vt`) into an output, ENO or `=>` target; in a region, after copying it.
+    void storeTarget(Expr& target, uint32_t v, const Type* vt) {
+        if (target.kind == ExprKind::BitAccess) {
+            auto& b = target.as<BitAccess>();
+            if (!isTemp(v)) v = copyToTemp(v, b.type);
+            Place p = placeOf(*b.base);
+            noteUndo(p, kNoRef, b.base->type->size);
+            storeBitAt(p, b, v);
+            return;
+        }
+        Place p = placeOf(target);
+        noteUndo(p, kNoRef, p.type->size);
+        store(p, v, vt);
+    }
+
     /// EN/ENO around a standard function (StdFn::Eval): a fault inside sets ENO := FALSE and the
     /// result to its type's default; EN = FALSE skips the evaluation.
     uint32_t genWrapped(Call& c) {
         Expr& inner = *c.args[0].value;
         uint32_t result = tempFor(c.type);
+        const bool hasEn = c.enArg >= 0, hasEno = c.enoArg >= 0;
         Label skip, handler, done, end;
-        if (c.enArg >= 0) {
+        uint32_t enoTemp = 0;
+        if (hasEno) {
+            openRegion(c);
+            enoTemp = temp(1, 1);
+            regionTemps();
+            handler.uses.push_back(emit(Op::Try, TypeKind::Void, 0, enoTemp));
+        }
+        if (hasEn) {
             uint32_t en = gen(*c.args[static_cast<size_t>(c.enArg)].value);
             jumpTo(Op::Jz, skip, en);
-        }
-        uint32_t enoTemp = 0;
-        if (c.enoArg >= 0) {
-            enoTemp = temp(1, 1);
-            handler.uses.push_back(emit(Op::Try, TypeKind::Void, 0, enoTemp));
+            openScope();  // EN = FALSE skips what follows
         }
         uint32_t v = gen(inner);
         copyValue(result, c.type, v, inner.type);
-        if (c.enoArg >= 0) {
+        if (hasEn) closeScope();
+        if (hasEno) {
             emit(Op::EndTry);
             emit(Op::Mov, TypeKind::Void, enoTemp, constBool(true), 0, 1);
             jumpTo(Op::Jmp, done);
-            place(handler);
-            initVariable(result, c.type, nullptr);  // the type's default (a subrange: its lower limit)
+            if (hasEn) {
+                place(skip);
+                emit(Op::EndTry);
+                emit(Op::Mov, TypeKind::Void, enoTemp, constBool(false), 0, 1);
+                initVariable(result, c.type, nullptr);  // the type's default (a subrange: its lower limit)
+                jumpTo(Op::Jmp, done);
+            }
+            place(handler);  // the VM wrote FALSE to enoTemp
+            undoRegion(regions_.back());
+            initVariable(result, c.type, nullptr);
             place(done);
-            Expr& eno = *c.args[static_cast<size_t>(c.enoArg)].value;
-            store(placeOf(eno), enoTemp, eno.type);
-        }
-        if (c.enArg >= 0) {
+            closeRegion();
+            storeTarget(*c.args[static_cast<size_t>(c.enoArg)].value, enoTemp, p_.types.elementary(TypeKind::Bool));
+        } else if (hasEn) {
             jumpTo(Op::Jmp, end);
             place(skip);
-            initVariable(result, c.type, nullptr);  // the type's default (a subrange: its lower limit)
-            if (c.enoArg >= 0) {
-                Expr& eno = *c.args[static_cast<size_t>(c.enoArg)].value;
-                store(placeOf(eno), constBool(false), eno.type);
-            }
+            initVariable(result, c.type, nullptr);
             place(end);
         }
         return result;
@@ -1001,63 +1338,62 @@ private:
         PouInfo& pou = *c.pou;
         bool block = c.callKind == CallKind::Block;
         calls_[pou_].insert(&pou);
+        const bool hasEn = c.enArg >= 0, hasEno = c.enoArg >= 0;
+        uint32_t result = !block && pou.resultSymbol ? tempFor(pou.result) : 0;
 
-        Place inst;
-        if (block) inst = placeOf(*c.callee);
-
-        // Inputs and in-out references, evaluated before anything is written
-        std::vector<Expr*> inputs;
-        std::vector<size_t> inputArg;
-        for (size_t i = 0; i < c.args.size(); i++) {
-            Symbol* p = c.argParam[i];
-            if (static_cast<int>(i) == c.enArg) {
-                inputs.push_back(c.args[i].value.get());
-                inputArg.push_back(i);
-            } else if (p && p->kind == SymKind::Input) {
-                inputs.push_back(c.args[i].value.get());
-                inputArg.push_back(i);
-            }
-        }
-        std::vector<uint32_t> values = evalAll(inputs);
-        std::map<size_t, uint32_t> refs;
-        for (size_t i = 0; i < c.args.size(); i++) {
-            Symbol* p = c.argParam[i];
-            if (p && p->kind == SymKind::InOut) refs[i] = refOf(placeOf(*c.args[i].value));
-        }
-
-        Label skip, done;
-        uint32_t enOp = 0;
-        bool hasEn = c.enArg >= 0;
-        for (size_t k = 0; k < inputArg.size(); k++) {
-            if (static_cast<int>(inputArg[k]) == c.enArg) enOp = values[k];
-        }
-        if (hasEn) jumpTo(Op::Jz, skip, enOp);
-
-        // ENO: a caught fault undoes the call: the called block's instance, its in-out arguments
-        // and the tag mirrors are restored from snapshots taken here
-        uint32_t enoTemp = 0;
-        Label handler;
-        uint32_t instSnap = 0, globSnap = 0;
-        std::vector<std::pair<size_t, uint32_t>> inOutSnaps;
-        if (c.enoArg >= 0) {
-            if (block) {
-                instSnap = temp(pou.instanceSize, 8);
-                if (!inst.indirect) emit(Op::Mov, TypeKind::Void, instSnap, inst.op, 0, pou.instanceSize);
-                else emit(Op::Load, TypeKind::Void, instSnap, refOf(inst), 0, pou.instanceSize);
-            }
-            if (p_.globalsSize > 0) {
+        // ENO: everything below, EN and the arguments included, is inside the region
+        Label skip, handler, done, end;
+        uint32_t enoTemp = 0, globSnap = 0;
+        if (hasEno) {
+            openRegion(c);
+            if (block && p_.globalsSize > 0) {
+                // A block may write tags of its own (VAR_EXTERNAL); a function reaches them only through
+                // its in-out and output arguments, which are copied one by one
                 globSnap = temp(p_.globalsSize, 8);
                 emit(Op::Mov, TypeKind::Void, globSnap, operand(Seg::Global, 0), 0, p_.globalsSize);
             }
-            for (auto& [i, ref] : refs) {
-                const Type* pt = c.argParam[i]->type;
-                uint32_t snap = temp(pt->size, 8);
-                emit(Op::Load, TypeKind::Void, snap, ref, 0, pt->size);
-                inOutSnaps.push_back({i, snap});
-            }
             enoTemp = temp(1, 1);
-            uint32_t at = emit(Op::Try, TypeKind::Void, 0, enoTemp);
-            handler.uses.push_back(at);
+            regionTemps();
+            handler.uses.push_back(emit(Op::Try, TypeKind::Void, 0, enoTemp));
+        }
+        // EN first, wherever it is written: FALSE runs nothing else, not even the other arguments
+        if (hasEn) {
+            uint32_t en = gen(*c.args[static_cast<size_t>(c.enArg)].value);
+            jumpTo(Op::Jz, skip, en);
+            openScope();  // EN = FALSE skips what follows
+        }
+
+        Place inst;
+        if (block) {
+            inst = placeOf(*c.callee);
+            noteUndo(inst, kNoRef, pou.instanceSize);
+        }
+
+        // Inputs and in-out references, left to right as written, before anything is written to
+        // the callee; a value that a later argument's call could change is copied first
+        std::vector<size_t> order;
+        for (size_t i = 0; i < c.args.size(); i++) {
+            Symbol* p = c.argParam[i];
+            if (static_cast<int>(i) == c.enArg || !p) continue;
+            if (p->kind == SymKind::Input || p->kind == SymKind::InOut) order.push_back(i);
+        }
+        std::map<size_t, uint32_t> values, refs;
+        for (size_t k = 0; k < order.size(); k++) {
+            size_t i = order[k];
+            Symbol* p = c.argParam[i];
+            Expr& actual = *c.args[i].value;
+            if (p->kind == SymKind::InOut) {
+                Place pl = placeOf(actual);
+                uint32_t ref = refOf(pl);
+                noteUndo(pl, ref, p->type->size);
+                refs[i] = ref;
+                continue;
+            }
+            uint32_t v = gen(actual);
+            bool laterCall = false;
+            for (size_t j = k + 1; j < order.size(); j++) laterCall = laterCall || hasCall(*c.args[order[j]].value);
+            if (laterCall && !isTemp(v) && vm::segOf(v) != Seg::Const) v = copyToTemp(v, actual.type);
+            values[i] = v;
         }
 
         auto paramPlace = [&](const Symbol& p) -> Place {
@@ -1076,14 +1412,12 @@ private:
 
         // Write inputs; formal calls of functions give missing inputs their initial values
         std::set<const Symbol*> given;
-        for (size_t k = 0; k < inputArg.size(); k++) {
-            size_t i = inputArg[k];
-            if (static_cast<int>(i) == c.enArg) continue;
+        for (auto& [i, v] : values) {
             Symbol* p = c.argParam[i];
             given.insert(p);
             Place pl = paramPlace(*p);
-            if (!pl.indirect) copyValue(pl.op, p->type, values[k], c.args[i].value->type);
-            else store(pl, values[k], c.args[i].value->type);
+            if (!pl.indirect) copyValue(pl.op, p->type, v, c.args[i].value->type);
+            else store(pl, v, c.args[i].value->type);
         }
         if (!block) {
             for (Symbol* p : pou.inputs) {
@@ -1114,18 +1448,10 @@ private:
         } else {
             emit(Op::CallFbRef, TypeKind::Void, static_cast<uint32_t>(pou.index), refOf(inst));
         }
-        if (c.enoArg >= 0) {
-            emit(Op::EndTry);
-            emit(Op::Mov, TypeKind::Void, enoTemp, constBool(true), 0, 1);
-        }
         for (int b : inOutBindings) emit(Op::Dirty, TypeKind::Void, static_cast<uint32_t>(b));
 
         // Result and outputs: copied out of the callee frame before anything else can call
-        uint32_t result = 0;
-        if (!block && pou.resultSymbol) {
-            result = tempFor(pou.result);
-            emit(Op::Mov, TypeKind::Void, result, operand(Seg::Next, pou.resultSymbol->offset), 0, pou.result->size);
-        }
+        if (result) emit(Op::Mov, TypeKind::Void, result, operand(Seg::Next, pou.resultSymbol->offset), 0, pou.result->size);
         std::vector<std::pair<size_t, uint32_t>> outs;
         for (size_t i = 0; i < c.args.size(); i++) {
             Symbol* p = c.argParam[i];
@@ -1135,35 +1461,37 @@ private:
             if (!isTemp(v)) v = copyToTemp(v, p->type);
             outs.push_back({i, v});
         }
+        // The `=>` stores are inside the region too: one that does not fit (a subrange, a shorter
+        // STRING) is caught like a fault in the call, and the targets stored before it are put back
         for (auto& [i, v] : outs) {
             Expr& target = *c.args[i].value;
             Symbol* p = c.argParam[i];
             uint32_t w = widen(v, p->type, target.type);
-            store(placeOf(target), w, baseOf(p->type)->kind == TypeKind::String ? p->type : target.type);
+            storeTarget(target, w, baseOf(p->type)->kind == TypeKind::String ? p->type : target.type);
         }
-        if (c.enoArg >= 0) {
+        if (hasEn) closeScope();
+        if (hasEno) {
+            emit(Op::EndTry);
+            emit(Op::Mov, TypeKind::Void, enoTemp, constBool(true), 0, 1);
             jumpTo(Op::Jmp, done);
-            place(handler);  // the VM wrote FALSE to enoTemp
-            if (block) {
-                if (!inst.indirect) emit(Op::Mov, TypeKind::Void, inst.op, instSnap, 0, pou.instanceSize);
-                else emit(Op::Store, TypeKind::Void, refOf(inst), instSnap, 0, pou.instanceSize);
+            if (hasEn) {
+                place(skip);
+                emit(Op::EndTry);
+                emit(Op::Mov, TypeKind::Void, enoTemp, constBool(false), 0, 1);
+                if (result) initVariable(result, pou.result, nullptr);
+                jumpTo(Op::Jmp, done);
             }
+            place(handler);  // the VM wrote FALSE to enoTemp
+            undoRegion(regions_.back());
             if (globSnap) emit(Op::Mov, TypeKind::Void, operand(Seg::Global, 0), globSnap, 0, p_.globalsSize);
-            for (auto& [i, snap] : inOutSnaps) emit(Op::Store, TypeKind::Void, refs[i], snap, 0, c.argParam[i]->type->size);
             if (result) initVariable(result, pou.result, nullptr);
             place(done);
-            Expr& eno = *c.args[static_cast<size_t>(c.enoArg)].value;
-            store(placeOf(eno), enoTemp, eno.type);
-        }
-        if (hasEn) {
-            Label end;
+            closeRegion();
+            storeTarget(*c.args[static_cast<size_t>(c.enoArg)].value, enoTemp, p_.types.elementary(TypeKind::Bool));
+        } else if (hasEn) {
             jumpTo(Op::Jmp, end);
             place(skip);
             if (result) initVariable(result, pou.result, nullptr);
-            if (c.enoArg >= 0) {
-                Expr& eno = *c.args[static_cast<size_t>(c.enoArg)].value;
-                store(placeOf(eno), constBool(false), eno.type);
-            }
             place(end);
         }
         (void)statement;
@@ -1374,6 +1702,10 @@ private:
     Label* returnLabel_ = nullptr;
     std::map<PouInfo*, std::set<PouInfo*>> calls_;
     std::vector<bool> stored_;  // per binding: some code stores to it (Dirty)
+    std::map<const Type*, uint64_t> entries_;  // entriesOf, by type, for arrayEntries_
+    uint64_t arrayEntries_ = kMaxArrayEntries;
+    std::map<const Type*, uint32_t> nodes_;  // nodeOf, by type
+    bool tooManyVars_ = false;
 };
 
 }  // namespace

@@ -402,6 +402,13 @@ private:
         return true;
     }
 
+    /// A keyword where a declaration names its variable: `by : BYTE;`, `step, x : INT;`.
+    bool keywordAsName() const {
+        Tok k = cur().kind;
+        return isKeyword(k) && k != Tok::KwEndVar && !isVarSectionStart(k) && !isTopLevel(k) &&
+               (ahead(1).kind == Tok::Colon || ahead(1).kind == Tok::Comma);
+    }
+
     /// Returns false (after skipping it) for an unsupported section.
     bool parseVarSection(VarSection& s) {
         const Token& kw = take();
@@ -428,7 +435,9 @@ private:
             else if (at(Tok::KwPersistent)) { notSupported(cur()); take(); }
             else break;
         }
-        while (at(Tok::Identifier) && !d_.full()) {
+        // A keyword declared as a name (by : BYTE) is reported and its declaration skipped; the
+        // declarations after it are read as usual, so the rest of the POU is checked too
+        while ((at(Tok::Identifier) || keywordAsName()) && !d_.full()) {
             VarDecl decl;
             if (parseVarDecl(decl)) s.decls.push_back(std::move(decl));
         }
@@ -959,7 +968,7 @@ private:
         const Token& t = cur();
         switch (t.kind) {
             case Tok::IntLiteral: take(); return std::make_unique<IntLit>(t.loc, t.intValue);
-            case Tok::RealLiteral: take(); return std::make_unique<RealLit>(t.loc, t.realValue);
+            case Tok::RealLiteral: take(); return std::make_unique<RealLit>(t.loc, t.realValue, t.text);
             case Tok::KwTrue: take(); return std::make_unique<BoolLit>(t.loc, true);
             case Tok::KwFalse: take(); return std::make_unique<BoolLit>(t.loc, false);
             case Tok::StringLiteral: take(); return std::make_unique<StringLit>(t.loc, t.text);

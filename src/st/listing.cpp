@@ -183,8 +183,9 @@ public:
             }
             case ExprKind::Convert: {
                 const auto& c = e.as<ast::Convert>();
-                // Within one type (a subrange to its base, a STRING to another capacity) nothing is converted
-                if (kindName(c.operand->type) == kindName(c.type)) return expr(*c.operand);
+                // Within one type (a subrange to its base, a STRING to another capacity) nothing is converted;
+                // a ULINT position or index is taken as it is (the conversion only keeps it out of range)
+                if (kindName(c.operand->type) == kindName(c.type) || c.saturate) return expr(*c.operand);
                 return std::format("{}_{}_{}({})", kindName(c.operand->type), c.truncate ? "TRUNC" : "TO", kindName(c.type),
                                    expr(*c.operand));
             }

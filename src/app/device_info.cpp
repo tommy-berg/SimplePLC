@@ -228,6 +228,21 @@ json networkInterfaces() {
 
 }  // namespace
 
+std::vector<std::string> deviceAddresses() {
+    std::vector<std::string> out;
+#ifndef _WIN32
+    for (const json& iface : networkInterfaces()) {
+        if (!iface["up"].get<bool>()) continue;
+        for (const json& a : iface["addresses"]) {
+            std::string text = a.get<std::string>();
+            text = text.substr(0, text.find('/'));  // without the prefix length
+            if (std::find(out.begin(), out.end(), text) == out.end()) out.push_back(std::move(text));
+        }
+    }
+#endif
+    return out;
+}
+
 json collectDeviceInfo(const fs::path& dataDir, std::chrono::steady_clock::time_point started) {
     json device = {{"hostname", textOrNull(net::hostname())}, {"model", nullptr}, {"container", nullptr}};
     json system = {{"os", nullptr}, {"kernel", nullptr}, {"arch", nullptr}, {"uptime_s", nullptr},

@@ -6,6 +6,8 @@
 #include <limits>
 #include <system_error>
 
+#include "vm/arith.h"
+
 namespace simpleplc::st {
 
 std::string toUpper(std::string_view text) {
@@ -550,13 +552,13 @@ private:
         }
 
         if (real) {
+            // The LREAL value, rounded once from the digits (a REAL is read from the text in its own
+            // width); too small becomes 0.0, too large infinity: the analysis refuses it for its type
             Token t = make(Tok::RealLiteral, begin, at);
             double d = 0;
-            auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), d);
-            if (ec == std::errc::result_out_of_range || ptr != clean.data() + clean.size()) {
-                error("E_LITERAL_RANGE", at, "real literal is outside the range of LREAL");
-            }
+            if (!vm::decimalToBinary(clean, d)) d = std::numeric_limits<double>::infinity();
             t.realValue = d;
+            t.text = clean;
             return t;
         }
         Token t = make(Tok::IntLiteral, begin, at);

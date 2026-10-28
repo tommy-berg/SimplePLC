@@ -28,8 +28,12 @@ const char* libraryVersion();
  * and holding registers are writable, the input areas read-only.
  *
  * The tag table may change while the server runs; the address space follows
- * within one event-loop iteration. A link's read tag is served with status
- * Uncertain_LastUsableValue while the link's device does not answer.
+ * within one event-loop iteration. Reads and writes look the tag up by name in
+ * the image, under its lock, so until then they still go where the tag is now
+ * (refused when it is gone, has another type or is in an input area now). A
+ * link's read tag is served with status Uncertain_LastUsableValue while the
+ * link's device does not answer. The address space is the tag table's: no
+ * client may add or delete nodes or references (Bad_UserAccessDenied).
  *
  * Sessions: at most kMaxSessions, and none outlives its client's last request by
  * more than kMaxSessionTimeoutMs, whatever timeout the client asks for.

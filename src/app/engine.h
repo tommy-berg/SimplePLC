@@ -84,6 +84,9 @@ public:
     std::shared_ptr<Instance> instance() const;
     /// The PLC when `id` is its id, otherwise null.
     std::shared_ptr<Instance> find(std::string_view id) const;
+    /// Cold restart of `instance` (STOP, retentive memory cleared, open again in RUN), under the Engine's lock:
+    /// a setup or a reopen at the same moment waits for it. False when `instance` is no longer the PLC.
+    bool coldRestart(const std::shared_ptr<Instance>& instance, const log::Author& by);
 
     /// Replaces the PLC's configuration, changing only what changed (see Instance::reconfigure). A task
     /// that names a program that does not exist is refused unless `createPrograms`. `report` says which
@@ -118,6 +121,7 @@ private:
     std::expected<void, std::string> lockDataDir();
     void unlockDataDir();
 
+    std::mutex lifecycleMutex_;  // taken first, by what closes, reopens or replaces the PLC (restart, setup, changes, close)
     mutable std::mutex mutex_;
     std::filesystem::path dataDir_;
     FirstRun firstRunDefaults_;

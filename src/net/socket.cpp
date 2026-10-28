@@ -1,8 +1,12 @@
 #include "net/socket.h"
 
+#include <condition_variable>
 #include <cstring>
 #include <format>
+#include <map>
 #include <mutex>
+#include <system_error>
+#include <thread>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -11,6 +15,9 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -87,6 +94,33 @@ bool isInterrupted(int error) {
     return error == WSAEINTR;
 #else
     return error == EINTR;
+#endif
+}
+
+bool isOutOfDescriptors(int error) {
+#ifdef _WIN32
+    return error == WSAEMFILE || error == WSAENOBUFS;
+#else
+    return error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM;
+#endif
+}
+
+bool isConnectionAborted(int error) {
+#ifdef _WIN32
+    return error == WSAECONNABORTED || error == WSAECONNRESET || error == WSAETIMEDOUT;
+#else
+    return error == ECONNABORTED || error == ECONNRESET || error == EPROTO || error == EPERM || error == ETIMEDOUT ||
+           error == EHOSTUNREACH || error == ENETUNREACH;
+#endif
+}
+
+uint64_t openFileLimit() {
+#ifdef _WIN32
+    return 0;
+#else
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return 0;
+    return static_cast<uint64_t>(limit.rlim_cur);
 #endif
 }
 
@@ -192,27 +226,142 @@ std::expected<Socket, NetError> listenTcp(const std::string& hostIn, uint16_t po
     return std::unexpected(lastFailure);
 }
 
-std::expected<Socket, std::string> connectTcp(const std::string& host, uint16_t port,
-                                              std::chrono::milliseconds timeout,
-                                              const std::function<bool()>& keepWaiting) {
-    initialize();
+namespace {
+
+/// getaddrinfo() for a TCP connection to `host`; `numericOnly`: only an address written as numbers (no lookup).
+std::expected<std::vector<Endpoint>, std::string> lookUp(const std::string& host, uint16_t port, bool numericOnly) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
+    hints.ai_flags = AI_NUMERICSERV | (numericOnly ? AI_NUMERICHOST : 0);
     addrinfo* list = nullptr;
     std::string service = std::to_string(port);
     if (int rc = getaddrinfo(host.c_str(), service.c_str(), &hints, &list); rc != 0) {
         return std::unexpected(std::format("cannot resolve '{}': {}", host, gai_strerror(rc)));
     }
+    std::vector<Endpoint> out;
+    for (addrinfo* ai = list; ai; ai = ai->ai_next) {
+        Endpoint e;
+        if (ai->ai_addrlen > sizeof(e.address)) continue;
+        std::memcpy(&e.address, ai->ai_addr, ai->ai_addrlen);
+        e.length = static_cast<socklen_t>(ai->ai_addrlen);
+        e.family = ai->ai_family;
+        e.socktype = ai->ai_socktype;
+        e.protocol = ai->ai_protocol;
+        out.push_back(e);
+    }
+    freeaddrinfo(list);
+    if (out.empty()) return std::unexpected(std::format("no usable address for '{}'", host));
+    return out;
+}
 
+}  // namespace
+
+struct Resolver::Lookup {
+    std::string host;  // set before the thread starts, then only read
+    uint16_t port = 0;
+    std::mutex mutex;
+    std::condition_variable done;
+    bool finished = false;
+    std::expected<std::vector<Endpoint>, std::string> result = std::unexpected(std::string());
+};
+
+Resolver::Resolver() = default;
+// A lookup still running keeps its own share of the state and ends on its own
+Resolver::~Resolver() = default;
+
+namespace {
+
+// Lookups in flight, shared by everyone who asks for the same name meanwhile (an API probe and a link, say), and at
+// most kMaxLookups names at once: a name whose DNS answer takes seconds must not leave a thread per request
+constexpr size_t kMaxLookups = 16;
+std::mutex lookupsMutex;
+std::map<std::pair<std::string, uint16_t>, std::weak_ptr<Resolver::Lookup>> lookupsInFlight;
+
+}  // namespace
+
+std::expected<std::vector<Endpoint>, std::string> Resolver::resolve(const std::string& host, uint16_t port,
+                                                                    std::chrono::steady_clock::time_point deadline,
+                                                                    const std::function<bool()>& keepWaiting) {
+    initialize();
+    auto allowed = std::chrono::round<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (auto numeric = lookUp(host, port, true)) return numeric;
+    if (!pending_ || pending_->host != host || pending_->port != port) {
+        std::lock_guard registry(lookupsMutex);
+        std::erase_if(lookupsInFlight, [](const auto& entry) { return entry.second.expired(); });
+        if (auto running = lookupsInFlight[{host, port}].lock()) {
+            pending_ = std::move(running);  // someone asks for it already: wait for that answer
+        } else if (lookupsInFlight.size() > kMaxLookups) {
+            lookupsInFlight.erase({host, port});
+            return std::unexpected(std::format("cannot look up '{}' now: {} other name lookups are still waiting for their DNS "
+                                               "answers; check the DNS server, or give an IP address", host, kMaxLookups));
+        } else {
+            auto lookup = std::make_shared<Lookup>();
+            lookup->host = host;
+            lookup->port = port;
+            try {
+                std::thread([lookup] {
+#if defined(__linux__)
+                    // A thread inherits a real-time link thread's SCHED_FIFO; a lookup is no real-time work
+                    sched_param normal{};
+                    pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
+#endif
+                    auto result = lookUp(lookup->host, lookup->port, false);
+                    {
+                        std::lock_guard lock(lookup->mutex);
+                        lookup->result = std::move(result);
+                        lookup->finished = true;
+                        lookup->done.notify_all();
+                    }
+                    std::lock_guard forget(lookupsMutex);  // answered: the next one asks again
+                    if (auto it = lookupsInFlight.find({lookup->host, lookup->port}); it != lookupsInFlight.end() &&
+                                                                                    it->second.lock() == lookup) {
+                        lookupsInFlight.erase(it);
+                    }
+                }).detach();
+            } catch (const std::system_error& e) {
+                lookupsInFlight.erase({host, port});
+                return std::unexpected(std::format("cannot look up '{}': {}", host, e.what()));
+            }
+            lookupsInFlight[{host, port}] = lookup;
+            pending_ = std::move(lookup);
+        }
+    }
+    std::shared_ptr<Lookup> lookup = pending_;
+    while (true) {
+        {
+            std::unique_lock lock(lookup->mutex);
+            auto now = std::chrono::steady_clock::now();
+            if (!lookup->finished && now < deadline) {
+                auto slice = keepWaiting ? std::min<std::chrono::steady_clock::duration>(deadline - now, std::chrono::milliseconds(kWaitSliceMs))
+                                         : deadline - now;
+                lookup->done.wait_for(lock, slice);
+            }
+            if (lookup->finished) {
+                auto result = lookup->result;  // a copy: others waiting for the same lookup read it too
+                lock.unlock();
+                pending_.reset();  // answered: the next call asks again
+                return result;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return std::unexpected(std::format("looking up '{}' took longer than {} ms (still trying; check the host name "
+                                                   "and the DNS server, or give an IP address)", host, allowed.count()));
+            }
+        }
+        if (keepWaiting && !keepWaiting()) return std::unexpected(std::string("cancelled"));
+    }
+}
+
+std::expected<Socket, std::string> connectTcp(const std::vector<Endpoint>& endpoints, const std::string& host, uint16_t port,
+                                              std::chrono::milliseconds timeout, const std::function<bool()>& keepWaiting) {
+    initialize();
     std::string failure = std::format("cannot connect to {}:{}", host, port);
     auto deadline = std::chrono::steady_clock::now() + timeout;
-    for (addrinfo* ai = list; ai; ai = ai->ai_next) {
-        Socket sock(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+    for (const Endpoint& e : endpoints) {
+        Socket sock(::socket(e.family, e.socktype, e.protocol));
         if (!sock || !setNonBlocking(sock.get())) continue;
         setNoDelay(sock.get());
-        if (::connect(sock.get(), ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) != 0) {
+        if (::connect(sock.get(), reinterpret_cast<const sockaddr*>(&e.address), e.length) != 0) {
             int err = lastError();
             if (!isWouldBlock(err)) {
                 failure = std::format("cannot connect to {}:{}: {}", host, port, errorText(err));
@@ -230,7 +379,6 @@ std::expected<Socket, std::string> connectTcp(const std::string& host, uint16_t 
                 ready = net::poll(&pfd, 1, wait);
                 if (ready != 0 || wait >= remaining) break;
                 if (keepWaiting && !keepWaiting()) {
-                    freeaddrinfo(list);
                     return std::unexpected(std::format("cannot connect to {}:{}: cancelled", host, port));
                 }
             }
@@ -247,11 +395,18 @@ std::expected<Socket, std::string> connectTcp(const std::string& host, uint16_t 
                 continue;
             }
         }
-        freeaddrinfo(list);
         return sock;
     }
-    freeaddrinfo(list);
     return std::unexpected(failure);
+}
+
+std::expected<Socket, std::string> connectTcp(const std::string& host, uint16_t port,
+                                              std::chrono::milliseconds timeout,
+                                              const std::function<bool()>& keepWaiting) {
+    Resolver resolver;
+    auto endpoints = resolver.resolve(host, port, std::chrono::steady_clock::now() + timeout, keepWaiting);
+    if (!endpoints) return std::unexpected(endpoints.error());
+    return connectTcp(*endpoints, host, port, timeout, keepWaiting);
 }
 
 Socket accept(socket_t listener) {

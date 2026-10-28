@@ -222,6 +222,7 @@ function live(path, handlers, expectMs = 1000) {
     let closed = false;
     const key = {};
 
+    let afterOffline = false;  // the last event was a fleet's "offline"
     const fresh = () => {
         lastEvent = Date.now();
         delay = 1000;
@@ -232,9 +233,10 @@ function live(path, handlers, expectMs = 1000) {
         app.streams.add(source);
         for (const [name, fn] of Object.entries(handlers)) {
             source.addEventListener(name, event => {
-                // A fleet says a device went silent with an event of its own: that is not fresh data
-                if (name === 'offline') setStale(key, true);
-                else fresh();
+                // Any event, a fleet's "offline" (a device went silent) too, says this page's connection works: the
+                // handler shows what is offline; "Connection lost" is for the browser's own connection only
+                fresh();
+                afterOffline = name === 'offline';
                 try {
                     fn(JSON.parse(event.data));
                 } catch (e) {
@@ -243,7 +245,9 @@ function live(path, handlers, expectMs = 1000) {
             });
         }
         source.addEventListener('error', () => {
-            setStale(key, true);
+            // A fleet ends a device's stream after saying it is offline: that end is not a lost connection
+            if (afterOffline) afterOffline = false;
+            else setStale(key, true);
             // CLOSED: the browser gave up (a 401 or an error status); CONNECTING: it retries by itself
             if (source.readyState === EventSource.CLOSED) reconnect();
         });
@@ -497,6 +501,15 @@ function accountMenu() {
     });
     menu.addEventListener('click', e => {
         if (e.target.closest('a')) menu.hidden = true;
+    });
+    // A menu (role="menu") is walked with the arrow keys, as screen readers announce it
+    menu.addEventListener('keydown', e => {
+        const items = [...menu.querySelectorAll('[role="menuitem"]')];
+        const at = items.indexOf(document.activeElement);
+        const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[e.key];
+        if (to === undefined) return;
+        e.preventDefault();
+        items[(to + items.length) % items.length].focus();
     });
     return h('div', { class: 'account' }, button, menu);
 }

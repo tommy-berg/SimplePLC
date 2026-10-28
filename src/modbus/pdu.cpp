@@ -240,6 +240,10 @@ std::string exceptionText(uint8_t code) {
 std::vector<uint8_t> handleRequest(std::span<const uint8_t> pdu, ProcessImage& image,
                                    const DeviceIdentity& identity) {
     if (pdu.empty()) return exception(0, kIllegalFunction);
+    // Function codes 128-255 are reserved for exception responses (Modbus Application Protocol 1.1b3, 4.1): such
+    // a PDU is no request, and every answer would be wrong, an exception carries function code | 0x80, which for
+    // 0x83 is 0x83 again and reads as exception 1 to function 3. Not answered; the connection goes on
+    if (pdu[0] & 0x80) return {};
     switch (pdu[0]) {
         case fc::kReadCoils:              return readEntries(pdu, image, Area::Coil, kMaxReadBits);
         case fc::kReadDiscreteInputs:     return readEntries(pdu, image, Area::DiscreteInput, kMaxReadBits);

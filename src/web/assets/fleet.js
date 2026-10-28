@@ -74,7 +74,7 @@ async function viewFleet() {
         const key = plc.device ? plc.device.url : plc.id;
         const offline = plc.online === false;
         if (!offline) seenAt.set(key, Date.now());
-        const seen = seenAt.get(key);
+        const seen = (plc.device && plc.device.seen_ms) || seenAt.get(key);  // the fleet's own memory outlives this page
         r.glyph.update(lightState(plc, { offline }));
         setText(r.name, plcLabel(plc));
         r.name.setAttribute('href', `#/plc/${enc(plc.id)}/overview`);
@@ -86,7 +86,8 @@ async function viewFleet() {
         const down = links.filter(linkDown).length;
         const lc = plc.last_change;
         fill(r.state, h('span', { class: tone }, word),
-            offline ? h('span', { class: 'secondary' }, seen ? `Last seen ${formatWhen(seen)}` : plc.state === 'token_refused' ? 'Its token was refused' : 'Not seen since this page opened')
+            offline ? [h('span', { class: 'secondary' }, seen ? `Last seen ${formatWhen(seen)}` : plc.state === 'token_refused' ? 'Its token was refused' : 'Not seen since the fleet started'),
+                plc.device && plc.device.error ? h('span', { class: 'secondary' }, sentence(plc.device.error)) : null]
                 : plc.forces ? h('span', { class: 'secondary is-attn' }, `${plc.forces} forced`) : null);
         const programs = [...new Set((plc.tasks || []).map(x => `${x.program}.st`))].join(', ');
         fill(r.program, offline ? h('span', { class: 'muted' }, '–') : f
@@ -244,16 +245,19 @@ function adoptForm(done, cancel) {
 function fleetAgents() {
     const base = `${location.protocol}//${location.host}`;
     const result = h('div', { class: 'result', hidden: true });
+    let command = null;  // once made, the same command (and token) is copied again: a click is not a new agent
     const button = isAdmin() ? h('button', { class: 'btn', type: 'button', onclick: async () => {
+        if (command) return copy(command);
         button.disabled = true;
         try {
             const d = new Date();
             const created = await api('POST', '/tokens', { name: `agent-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}`, role: 'admin' });
-            const command = mcpCommand(base, created.token);
+            command = mcpCommand(base, created.token);
             const copied = await copy(command);
             fill(result, h('pre', { class: 'command' }, command),
-                h('p', { class: 'secondary' }, `${copied ? 'Copied. ' : ''}It carries a new fleet token, ${created.name}; revoke it under Users and tokens. It is shown only here, once.`));
+                h('p', { class: 'secondary' }, `${copied ? 'Copied. ' : ''}It carries a new fleet token, ${created.name}; revoke it under Users and tokens. It is shown only on this page.`));
             result.hidden = false;
+            setText(button, 'Copy again');
         } catch (err) {
             toast(err.message, 'error');
         }
@@ -316,15 +320,15 @@ async function viewHelp() {
         h('div', { class: 'rows rows-top' },
             row('States', h('dl', { class: 'states-dl' },
                 state('Running', 'is-run', 'The program runs every cycle and drives the outputs.'),
-                state('Stopped', 'is-off', 'The program does not run. Outputs with a substitute value get it; the others keep their last value. Modbus and OPC UA keep serving, and links keep polling.'),
-                state('Fault', 'is-fault', 'A task stopped on an error, such as F_DIV_ZERO. Outputs went to their substitute values. The PLC page names the task, file and line. Fix the program, download it, then use Warm restart.'),
+                state('Stopped', 'is-off', 'The program does not run. Outputs with a substitute value get it; the others keep their last value, and forced values stay forced. Modbus and OPC UA keep serving, and links keep polling.'),
+                state('Fault', 'is-fault', 'A task stopped on an error, such as F_DIV_ZERO. Outputs went to their substitute values, except forced ones. The PLC page names the task, file and line. Fix the program, download it, then use Warm restart.'),
                 state('Offline', 'is-off', 'The page cannot reach the device. It shows the last known state and when it was last seen. The PLC itself may still be running.'),
-                state('Forced', 'is-attn', 'A value held by hand. The program and links cannot change it until it is released. Forced values are amber everywhere, and counted in the header.'))),
+                state('Forced', 'is-attn', 'A value held by hand. The program and links cannot change it until it is released, and STOP and FAULT do not either. Forced values are amber everywhere, and counted in the header.'))),
             row('Everyday jobs', h('div', { class: 'jobs' },
                 job('Change a value', 'Click it in I/O or in Watch. Modify shows the current and the new value; Enter writes it.'),
                 job('Hold a value', 'Force it from Modify. Release it on the Overview, one at a time or all together.'),
                 job('Change the program', 'Edit it under Program, then Download. The preview lists what keeps its value and what starts again.'),
-                job('Stop safely', 'Stop lists every output and the substitute value it will get before anything happens.'),
+                job('Stop safely', 'Stop lists every output and the substitute value it will get, and every forced value that stays, before anything happens.'),
                 job('Restart', 'A warm restart keeps RETAIN variables. A cold restart starts every variable from its initial value.'),
                 job('Connect a machine', 'I/O, Add device. Probe it, tick and name what to read and write, and create the tags and the link together.'),
                 job('Hand the I/O to SCADA', 'I/O, Export register map: every tag with its Modbus address and OPC UA node id, as CSV.'),

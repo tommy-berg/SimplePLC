@@ -21,6 +21,7 @@
 
 #include "app/config.h"
 #include "app/engine.h"
+#include "app/examples.h"
 #include "app/log.h"
 #include "app/version.h"
 #include "st/compiler.h"
@@ -98,7 +99,7 @@ Options:
 First run (a new data directory starts with these; later, change them in the panel or API):
   --id ID           PLC id (default: the host name; env SIMPLEPLC_ID)
   --name NAME       display name (env SIMPLEPLC_NAME)
-  --example NAME    start from an example (tank, blink, traffic-light, remote-io, factory-io-conveyor);
+  --example NAME    start from an example: {};
                     default "none": a blank PLC (env SIMPLEPLC_EXAMPLE)
   --modbus-port N   Modbus TCP port (default 502; env SIMPLEPLC_MODBUS_PORT)
   --opcua-port N    OPC UA port (default 4840; env SIMPLEPLC_OPCUA_PORT)
@@ -140,6 +141,16 @@ struct Options {
     std::exit(code);
 }
 
+/// A TCP port as given: the whole text a number from 1 to 65535 ("8080x" or "90000" is a mistake, not a port).
+int parsePort(const std::string& text, const std::string& what) {
+    int value = 0;
+    auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || ec != std::errc() || end != text.data() + text.size() || value < 1 || value > 65535) {
+        fail(std::format("{} must be a port number from 1 to 65535, not '{}'", what, text));
+    }
+    return value;
+}
+
 Options parseArgs(int argc, char** argv) {
     Options o;
     int i = 1;
@@ -155,24 +166,17 @@ Options parseArgs(int argc, char** argv) {
             if (i + 1 >= argc) fail(std::format("{} needs a value", arg));
             return argv[++i];
         };
-        auto number = [&]() -> int {
-            std::string text = value();
-            try {
-                return std::stoi(text);
-            } catch (...) {
-                fail(std::format("{} needs a number", arg));
-            }
-        };
+        auto port = [&]() -> int { return parsePort(value(), arg); };
         if (arg == "--help" || arg == "-h") o.command = "help";
         else if (arg == "--version" || arg == "-V") o.command = "version";
         else if (arg == "--data") o.dataDir = value();
-        else if (arg == "--port") o.webPort = number();
+        else if (arg == "--port") o.webPort = port();
         else if (arg == "--listen") o.webListen = value();
         else if (arg == "--id") o.id = value();
         else if (arg == "--name") o.name = value();
         else if (arg == "--example") o.example = value();
-        else if (arg == "--modbus-port") o.modbusPort = number();
-        else if (arg == "--opcua-port") o.opcuaPort = number();
+        else if (arg == "--modbus-port") o.modbusPort = port();
+        else if (arg == "--opcua-port") o.opcuaPort = port();
         else if (arg == "--device") o.devices.push_back(value());
         else if (arg == "--no-web") o.noWeb = true;
         else if (arg == "--web") o.web = true;
@@ -199,11 +203,7 @@ int portOption(const std::optional<int>& option, const char* envName, int fallba
     if (option) return *option;
     std::string e = env(envName);
     if (e.empty()) return fallback;
-    try {
-        return std::stoi(e);
-    } catch (...) {
-        fail(std::format("{} must be a number", envName));
-    }
+    return parsePort(e, envName);
 }
 
 Engine::FirstRun firstRunOptions(const Options& o) {
@@ -298,11 +298,53 @@ struct Runtime {
     std::unique_ptr<web::Auth> auth;
     std::unique_ptr<web::ApiService> api;
     std::unique_ptr<web::McpServer> mcp;
-    std::unique_ptr<web::WebServer> web;
-    int webPort = 0;
+    std::unique_ptr<web::WebServer> web;  ///< when the panel is wanted, also while it could not listen yet
+    int webPort = 0;                      ///< where it listens; 0 while it does not
+    int webPortWanted = 0;
     std::string webListen;
+    fs::path configFile;
 
     ~Runtime() { stop(); }
+
+    /// Starts the web panel; when it cannot listen, says why and how to fix it, and tries again later (retryWeb):
+    /// an address that comes up after the start (DHCP at boot) gets its panel then. It never falls back to every
+    /// interface, which would show the panel on networks it was kept off.
+    void startWeb() {
+        auto started = web->start(webListen, webPortWanted, true);
+        if (!started) {
+            bool address = !webListen.empty() && !web::isOwnAddress(webListen);  // "": every interface
+            log::write(log::Level::Error, "web", "",
+                       std::format("web panel not available: {}; {}, or set \"{}\" under \"web\" in {}; trying again every {} seconds",
+                                   started.error(),
+                                   address ? "start with --listen 0.0.0.0 for every interface (or one of the addresses above)"
+                                           : "start with --port N for a free port",
+                                   address ? "listen" : "port", configFile.string(), kWebRetry.count()));
+            nextWebTry = std::chrono::steady_clock::now() + kWebRetry;
+            return;
+        }
+        webPort = *started;
+        if (webPort != webPortWanted) {
+            log::write(log::Level::Warn, "web", "", std::format("port {} is in use, so the web panel uses port {}", webPortWanted, webPort));
+        }
+        bool loopback = webListen == "127.0.0.1" || webListen == "::1" || webListen == "localhost";
+        if (std::string token = env("SIMPLEPLC_TOKEN"); !token.empty() && token.size() < 16 && !loopback) {
+            log::write(log::Level::Warn, "web", "",
+                       "SIMPLEPLC_TOKEN is short and the web panel is reachable from the network; "
+                       "use at least 16 random characters (for example: openssl rand -hex 16)");
+        }
+    }
+
+    /// Called from the main loop: another try while the panel could not listen.
+    void retryWeb() {
+        if (!web || webPort != 0 || stopped || std::chrono::steady_clock::now() < nextWebTry) return;
+        auto started = web->start(webListen, webPortWanted, true);
+        if (!started) {
+            nextWebTry = std::chrono::steady_clock::now() + kWebRetry;
+            return;
+        }
+        webPort = *started;
+        log::write(log::Level::Info, "web", "", std::format("web panel available now on {}:{}", webListen, webPort));
+    }
 
     /// The clean stop: the web panel first (its requests end), then the PLC (its links send the substitute values).
     /// The objects stay usable afterwards (a closed engine answers "not open"), so a late caller finds no freed memory.
@@ -321,11 +363,16 @@ struct Runtime {
     }
 
 private:
+    static constexpr std::chrono::seconds kWebRetry{10};
     bool stopped = false;
+    std::chrono::steady_clock::time_point nextWebTry{};
 };
 
 std::unique_ptr<Runtime> startRuntime(const Options& o, bool withWeb) {
     auto rt = std::make_unique<Runtime>();
+    // Before anything runs: a mistyped port must not leave a started PLC behind when the process exits
+    std::optional<int> webPort = o.webPort;
+    if (!webPort && !env("SIMPLEPLC_WEB_PORT").empty()) webPort = parsePort(env("SIMPLEPLC_WEB_PORT"), "SIMPLEPLC_WEB_PORT");
     fs::path dataDir = resolveDataDir(o);
     warnIgnoredFirstRunOptions(o, dataDir);
     rt->engine = std::make_unique<Engine>(dataDir, firstRunOptions(o));
@@ -341,27 +388,12 @@ std::unique_ptr<Runtime> startRuntime(const Options& o, bool withWeb) {
 
     if (withWeb) {
         Config config = rt->engine->config();
-        int port = portOption(o.webPort, "SIMPLEPLC_WEB_PORT", config.web.port);
+        rt->webPortWanted = webPort.value_or(config.web.port);
         // An agent's private PLC (simpleplc mcp) serves its panel on this computer only, unless told otherwise
         rt->webListen = o.webListen.value_or(o.command == "mcp" ? std::string("127.0.0.1") : config.web.listen);
+        rt->configFile = dataDir / "config.json";
         rt->web = std::make_unique<web::WebServer>(*rt->api, *rt->auth, *rt->mcp);
-        auto started = rt->web->start(rt->webListen, port, true);
-        if (!started) {
-            log::write(log::Level::Error, "web", "", "web panel not available: " + started.error());
-            rt->web.reset();
-        } else {
-            rt->webPort = *started;
-            if (rt->webPort != port) {
-                log::write(log::Level::Warn, "web", "",
-                           std::format("port {} is in use, so the web panel uses port {}", port, rt->webPort));
-            }
-            bool loopback = rt->webListen == "127.0.0.1" || rt->webListen == "::1" || rt->webListen == "localhost";
-            if (std::string token = env("SIMPLEPLC_TOKEN"); !token.empty() && token.size() < 16 && !loopback) {
-                log::write(log::Level::Warn, "web", "",
-                           "SIMPLEPLC_TOKEN is short and the web panel is reachable from the network; "
-                           "use at least 16 random characters (for example: openssl rand -hex 16)");
-            }
-        }
+        rt->startWeb();
     }
     return rt;
 }
@@ -374,7 +406,12 @@ void printBanner(Runtime& rt, FILE* out) {
     };
     print(std::format("SimplePLC {}", kVersion));
     print(std::format("  Data       {}", rt.engine->dataDir().string()));
-    if (rt.web) {
+    if (rt.web && rt.webPort == 0) {
+        print(std::format("  Web panel  not available on {} (see the error above); it tries again every 10 seconds", rt.webListen));
+        if (rt.auth->needsSetup()) {
+            print(std::format("  Setup code {}   (enter it in the web panel to create your account)", rt.auth->setupToken()));
+        }
+    } else if (rt.web) {
         bool everywhere = rt.webListen == "0.0.0.0" || rt.webListen == "::";
         std::string host = everywhere ? lan : rt.webListen;
         std::string line = std::format("  Web panel  http://{}:{}", host, rt.webPort);
@@ -414,6 +451,7 @@ int runServer(const Options& o) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         rt->auth->flush();  // the tokens' last_used, once a minute, off the request path
         rt->engine->saveRetained();  // retentive memory, when it changed, at most once a second
+        rt->retryWeb();
     }
     std::fputs("Stopping...\n", stdout);
     rt.reset();
@@ -437,7 +475,9 @@ int runMcpStdio(const Options& o) {
             if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
             auto res = client.Post("/mcp", headers, line, "application/json");
             if (res && res->status == 202) continue;
-            if (res && res->status == 200) {
+            // The server's own JSON-RPC answer, also with an error status (a refused batch is a 400): the client hears it
+            json answer = res ? web::parseJson(res->body) : json(json::value_t::discarded);
+            if (res && (res->status == 200 || (answer.is_object() && answer.contains("jsonrpc")))) {
                 std::fputs(res->body.c_str(), stdout);
                 std::fputc('\n', stdout);
                 std::fflush(stdout);
@@ -486,33 +526,36 @@ int runMcpStdio(const Options& o) {
         };
         std::string line;
         bool closed = false;
+        std::string protocol;  // the session's MCP version, from its initialize: batches belong to the older ones
         while (!closed && std::getline(std::cin, line)) {
             if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
             json message = web::parseJson(line);
-            std::optional<json> response;
+            std::optional<std::string> out;
             std::lock_guard lock(gate->mutex);
             if (!gate->open) {
                 closed = true;  // stopping: the runtime is going away
                 break;
             }
             if (message.is_discarded()) {
-                response = json{{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", -32700}, {"message", "Parse error"}}}};
+                out = web::dumpJson({{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", -32700}, {"message", "Parse error"}}}});
             } else if (message.is_array()) {
-                // A JSON-RPC batch (protocol versions before 2025-06-18): each element answered on its own
-                json responses = json::array();
-                for (const json& m : message) {
-                    if (auto r = answer(m)) responses.push_back(*r);
+                // A JSON-RPC batch, with the same limits as over HTTP
+                try {
+                    out = mcp->handleBatch(message, local, protocol).body;
+                } catch (...) {
+                    out = web::dumpJson({{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", -32603}, {"message", "Internal error"}}}});
                 }
-                if (message.empty()) {
-                    response = json{{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", -32600}, {"message", "Invalid Request: an empty batch"}}}};
-                } else if (!responses.empty()) {
-                    response = responses;
+            } else if (auto response = answer(message)) {
+                if (message.is_object() && message.contains("method") && message["method"] == "initialize" && response->contains("result")) {
+                    const json& result = (*response)["result"];
+                    if (result.is_object() && result.contains("protocolVersion") && result["protocolVersion"].is_string()) {
+                        protocol = result["protocolVersion"].get<std::string>();
+                    }
                 }
-            } else {
-                response = answer(message);
+                out = web::dumpJson(*response);
             }
-            if (response) {
-                std::fputs((web::dumpJson(*response) + "\n").c_str(), stdout);
+            if (out) {
+                std::fputs((*out + "\n").c_str(), stdout);
                 std::fflush(stdout);
             }
         }
@@ -526,6 +569,7 @@ int runMcpStdio(const Options& o) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         rt->auth->flush();
         rt->engine->saveRetained();
+        rt->retryWeb();
     }
     // An answer in progress ends first, within a bound: a request that outlasts it (a probe of a silent device
     // can take 20 s) must not hold up the stop. The runtime is then stopped but kept alive, not destroyed, so
@@ -687,6 +731,55 @@ int checkFiles(const Options& o) {
     return r.ok ? 0 : 1;
 }
 
+#if defined(__linux__)
+/// One argument of a systemd ExecStart line: in double quotes with \ and " escaped, % (a specifier) as %% and
+/// $ (a variable) as $$, so systemd passes the path exactly as it is.
+std::string systemdQuoted(std::string_view text) {
+    std::string out = "\"";
+    for (char c : text) {
+        if (c == '\\' || c == '"') out += '\\';
+        if (c == '%' || c == '$') out += c;
+        out += c;
+    }
+    return out + "\"";
+}
+#endif
+
+#if defined(__APPLE__)
+/// Text for an XML element (a launchd property list): & < > " ' as entities, so a path like "R&D" stays one path.
+std::string xmlEscaped(std::string_view text) {
+    std::string out;
+    for (char c : text) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+/// The launchd agent of `exe` with data in `dataDir`: its console output (the banner with the setup code, and
+/// the log) goes to <data>/simpleplc.log.
+std::string launchdPlist(const fs::path& exe, const fs::path& dataDir) {
+    std::string logFile = xmlEscaped((dataDir / "simpleplc.log").string());
+    return std::format(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "  <key>Label</key><string>com.simpleplc</string>\n"
+        "  <key>ProgramArguments</key><array><string>{}</string><string>--data</string><string>{}</string></array>\n"
+        "  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n"
+        "  <key>StandardOutPath</key><string>{}</string>\n"
+        "  <key>StandardErrorPath</key><string>{}</string>\n"
+        "</dict>\n</plist>\n",
+        xmlEscaped(exe.string()), xmlEscaped(dataDir.string()), logFile, logFile);
+}
+#endif
+
 int installService(const Options& o) {
     fs::path exe = executablePath();
     fs::path dataDir = resolveDataDir(o);
@@ -705,10 +798,13 @@ int installService(const Options& o) {
         fs::path unit = "/etc/systemd/system/simpleplc.service";
         std::string content = std::format(
             "[Unit]\nDescription=SimplePLC soft PLC\nAfter=network-online.target\nWants=network-online.target\n\n"
-            "[Service]\nExecStart=\"{}\" --data \"{}\"\n{}"
-            "AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE\nRestart=always\nRestartSec=2\n\n"
+            "[Service]\nExecStart={} --data {}\n{}"
+            "AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE\n"
+            // Real-time mode locks the process's memory (no page faults in a cycle); as User= without CAP_IPC_LOCK
+            // that needs the limit raised. Only a system unit may: a user manager cannot raise a hard limit
+            "LimitMEMLOCK=infinity\nRestart=always\nRestartSec=2\n\n"
             "[Install]\nWantedBy=multi-user.target\n",
-            exe.string(), data.string(), user.empty() ? std::string() : std::format("User={}\n", user));
+            systemdQuoted(exe.string()), systemdQuoted(data.string()), user.empty() ? std::string() : std::format("User={}\n", user));
         if (auto ok = runtime::writeFileAtomic(unit, content); !ok) fail(ok.error());
         std::printf("Wrote %s (data in %s)\nStart it now and at every boot with:\n  systemctl daemon-reload\n"
                     "  systemctl enable --now simpleplc\nThe setup code is in: journalctl -u simpleplc\n",
@@ -720,11 +816,12 @@ int installService(const Options& o) {
     fs::path unit = fs::path(home) / ".config/systemd/user/simpleplc.service";
     std::string content = std::format(
         "[Unit]\nDescription=SimplePLC soft PLC\nAfter=network-online.target\n\n"
-        "[Service]\nExecStart=\"{}\" --data \"{}\"\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
-        exe.string(), dataDir.string());
+        "[Service]\nExecStart={} --data {}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
+        systemdQuoted(exe.string()), systemdQuoted(dataDir.string()));
     if (auto ok = runtime::writeFileAtomic(unit, content); !ok) fail(ok.error());
     std::printf("Wrote %s\nStart it now and at every login with:\n  systemctl --user daemon-reload\n"
                 "  systemctl --user enable --now simpleplc\n"
+                "The setup code is in: journalctl --user -u simpleplc\n"
                 "For a service that starts at boot without a login and may use port 502: sudo simpleplc install-service\n",
                 unit.string().c_str());
     return 0;
@@ -732,19 +829,14 @@ int installService(const Options& o) {
     std::string home = env("HOME");
     if (home.empty()) fail("HOME is not set");
     fs::path plist = fs::path(home) / "Library/LaunchAgents/com.simpleplc.plist";
-    std::string content = std::format(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-        "<plist version=\"1.0\">\n<dict>\n"
-        "  <key>Label</key><string>com.simpleplc</string>\n"
-        "  <key>ProgramArguments</key><array><string>{}</string><string>--data</string><string>{}</string></array>\n"
-        "  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n"
-        "  <key>StandardErrorPath</key><string>{}</string>\n"
-        "</dict>\n</plist>\n",
-        exe.string(), dataDir.string(), (dataDir / "simpleplc.log").string());
-    if (auto ok = runtime::writeFileAtomic(plist, content); !ok) fail(ok.error());
-    std::printf("Wrote %s\nStart it now and at every login with:\n  launchctl load -w %s\n",
-                plist.string().c_str(), plist.string().c_str());
+    // launchd opens the log file before SimplePLC runs: its directory must exist
+    std::error_code ec;
+    fs::create_directories(dataDir, ec);
+    if (ec) fail(std::format("cannot create {}: {}", dataDir.string(), ec.message()));
+    if (auto ok = runtime::writeFileAtomic(plist, launchdPlist(exe, dataDir)); !ok) fail(ok.error());
+    std::printf("Wrote %s\nStart it now and at every login with:\n  launchctl load -w %s\n"
+                "Its output, with the setup code for the first sign-in, goes to %s\n",
+                plist.string().c_str(), plist.string().c_str(), (dataDir / "simpleplc.log").string().c_str());
     return 0;
 #else
     std::printf("On Windows, add a scheduled task that runs at logon:\n"
@@ -765,7 +857,9 @@ int main(int argc, char** argv) {
     Options o = parseArgs(argc, argv);
     try {
         if (o.command == "help") {
-            std::fputs(std::format(kUsage, kVersion).c_str(), stdout);
+            std::string names;  // the examples built in, so the list cannot fall behind them
+            for (const auto& example : examples()) names += (names.empty() ? "" : ", ") + example.name;
+            std::fputs(std::format(kUsage, kVersion, names).c_str(), stdout);
             return 0;
         }
         if (o.command == "version") {

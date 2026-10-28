@@ -195,6 +195,7 @@ void Engine::saveRetained() {
 }
 
 void Engine::close() {
+    std::lock_guard lifecycle(lifecycleMutex_);
     std::lock_guard lock(mutex_);
     if (instance_) instance_->close();
     instance_.reset();
@@ -237,8 +238,24 @@ std::shared_ptr<Instance> Engine::find(std::string_view id) const {
     return instance_ && config_.plc.id == id ? instance_ : nullptr;
 }
 
+bool Engine::coldRestart(const std::shared_ptr<Instance>& instance, const log::Author& by) {
+    // One change of which PLC runs at a time (a restart, a setup, the end), but not under mutex_: closing waits for
+    // the links' last writes (up to seconds), which must not hold up every API request
+    std::lock_guard lifecycle(lifecycleMutex_);
+    {
+        std::lock_guard lock(mutex_);
+        // Replaced meanwhile (a setup): opening the old one again would be a second PLC on the same devices
+        if (!instance || instance != instance_) return false;
+    }
+    instance->close();
+    instance->clearRetained();
+    instance->open(true, by);  // a restart someone asked for ends in RUN, also after the next power-up
+    return true;
+}
+
 std::expected<void, std::vector<std::string>> Engine::update(PlcConfig next, const UpdateOptions& options,
                                                              ReconfigureReport* report) {
+    std::lock_guard lifecycle(lifecycleMutex_);  // a change may reopen the PLC (a new id): never in a restart's middle
     std::lock_guard lock(mutex_);
     return updateLocked(std::move(next), options, report);
 }
@@ -288,6 +305,7 @@ std::vector<std::string> Engine::missingPrograms(const PlcConfig& next) const {
 
 std::expected<uint64_t, Engine::ChangeError> Engine::change(const Edit& edit, std::optional<uint64_t> ifVersion,
                                                           const UpdateOptions& options, ReconfigureReport* report) {
+    std::lock_guard lifecycle(lifecycleMutex_);
     std::lock_guard lock(mutex_);
     if (ifVersion && *ifVersion != config_.configVersion) {
         return std::unexpected(ChangeError{true, {std::format("the configuration changed since you loaded it (version {}, "
@@ -301,12 +319,14 @@ std::expected<uint64_t, Engine::ChangeError> Engine::change(const Edit& edit, st
 
 std::expected<void, std::vector<std::string>> Engine::setup(PlcConfig next, const std::map<std::string, std::string>& programs,
                                                             bool run, const log::Author& by) {
+    std::lock_guard lifecycle(lifecycleMutex_);
     std::lock_guard lock(mutex_);
     return setupLocked(std::move(next), programs, run, by);
 }
 
 std::expected<void, Engine::ChangeError> Engine::setup(PlcConfig next, const std::map<std::string, std::string>& programs,
                                                        bool run, std::optional<uint64_t> ifVersion, const log::Author& by) {
+    std::lock_guard lifecycle(lifecycleMutex_);
     std::lock_guard lock(mutex_);
     if (ifVersion && *ifVersion != config_.configVersion) {
         return std::unexpected(ChangeError{true, {std::format("the configuration changed since you loaded it (version {}, "
@@ -324,11 +344,31 @@ std::expected<void, std::vector<std::string>> Engine::setupLocked(PlcConfig next
     candidate.configVersion++;  // programs change too, so always a new version
     if (auto problems = validateConfig(candidate, webPortInUse_); !problems.empty()) return std::unexpected(problems);
 
-    // Programs first, so the PLC starts with them
+    // Programs first, so the PLC starts with them. A setup that fails leaves the PLC as it was: the files it
+    // replaced are put back and the ones it created removed before the old configuration is used again
     runtime::ProgramStore store(dataDir_ / "programs");
+    std::map<std::string, std::optional<std::string>> replaced;  // name -> the text before (none: created now)
+    auto undo = [&](std::vector<std::string> problems) {
+        for (const auto& [name, text] : replaced) {
+            if (auto ok = text ? store.write(name, *text) : store.remove(name); !ok) problems.push_back(ok.error());
+        }
+        return std::unexpected(std::move(problems));
+    };
+    auto save = [&](const std::string& name, std::string_view source) -> std::expected<void, std::string> {
+        if (!replaced.count(name)) {
+            auto before = store.read(name);
+            replaced[name] = before ? std::optional<std::string>(*before) : std::nullopt;
+        }
+        return store.write(name, source);
+    };
     for (const auto& [name, source] : programs) {
-        if (auto ok = store.write(name, source); !ok) return std::unexpected(std::vector<std::string>{ok.error()});
+        if (auto ok = save(name, source); !ok) return undo({ok.error()});
     }
+    for (const TaskConfig& task : next.tasks) {
+        if (store.exists(task.program)) continue;
+        if (auto ok = save(task.program, templateProgram()); !ok) return undo({ok.error()});
+    }
+    if (auto ok = commit(candidate); !ok) return undo(ok.error());
     // From scratch: the old configuration's other programs would be libraries of the new ones, and its
     // deployed versions a fallback. They go to their history (restorable), and nothing old is deployed
     for (const runtime::ProgramInfo& p : store.list()) {
@@ -337,8 +377,6 @@ std::expected<void, std::vector<std::string>> Engine::setupLocked(PlcConfig next
         if (!used) (void)store.retire(p.name);
     }
     store.clearDeployed();
-    if (auto ok = writeMissingPrograms(next); !ok) return ok;
-    if (auto ok = commit(candidate); !ok) return ok;
 
     instance_->close();
     instance_->clearRetained();  // a new PLC starts from initial values

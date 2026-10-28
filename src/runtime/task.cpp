@@ -8,13 +8,13 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
-#elif defined(__APPLE__)
-#include <sys/mman.h>
 #endif
 
 #include "core/realtime.h"
 #include "st/lexer.h"
+#include "vm/transfer.h"
 
 namespace simpleplc::runtime {
 
@@ -71,8 +71,22 @@ bool tagFits(TagType t, uint8_t kind) {
 }  // namespace
 
 std::expected<void, std::string> lockMemory() {
-#if defined(__linux__) || defined(__APPLE__)
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) return std::unexpected(std::string(std::strerror(errno)));
+#if defined(__linux__)
+    // MCL_FUTURE under a limit (systemd's default is 8 MB) makes later allocations fail once it is reached:
+    // thread stacks, a compile's stack, the heap. Then only what is mapped now is locked
+    constexpr const char* kHow = "allow it with LimitMEMLOCK=infinity (systemd) or --ulimit memlock=-1 (Docker)";
+    rlimit limit{};
+    bool unlimited = getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur == RLIM_INFINITY;
+    if (mlockall(MCL_CURRENT | (unlimited ? MCL_FUTURE : 0)) != 0) {
+        return std::unexpected(std::format("memory could not be locked ({}); {}", std::strerror(errno), kHow));
+    }
+    if (!unlimited) {
+        return std::unexpected(std::format("only the memory in use at start is locked (the memory lock limit is {} KB), not the "
+                                           "tasks' and programs' that come later; {}", limit.rlim_cur / 1024, kHow));
+    }
+    return {};
+#elif defined(__APPLE__)
+    // macOS has no mlockall (ENOSYS): a warning at every start would say nothing the platform can change
     return {};
 #else
     return std::unexpected("not available on this platform");
@@ -135,131 +149,16 @@ std::shared_ptr<const vm::Image> Task::latestImage() const {
     return pending_ ? pending_->image : current_;
 }
 
-namespace {
-
-const vm::EnumInfo* enumOf(const vm::Image& image, const vm::VarEntry& v) {
-    for (const vm::EnumInfo& e : image.enums) {
-        if (e.name == v.typeName) return &e;
-    }
-    return nullptr;
-}
-
-bool sameEnumValues(const vm::EnumInfo& a, const vm::EnumInfo& b) {
-    if (a.values.size() != b.values.size()) return false;
-    for (size_t i = 0; i < a.values.size(); i++) {
-        if (a.values[i].first != b.values[i].first || st::toUpper(a.values[i].second) != st::toUpper(b.values[i].second)) return false;
-    }
-    return true;
-}
-
-/// The same definition, whatever the type is called: the same bytes mean the same value.
-bool sameDefinition(const vm::Image& from, const vm::VarEntry& a, const vm::Image& to, const vm::VarEntry& b) {
-    if (a.kind != b.kind || a.size != b.size || a.hasRange != b.hasRange || a.typeSig != b.typeSig) return false;
-    if (a.hasRange && (a.low != b.low || a.high != b.high)) return false;
-    const vm::EnumInfo* ea = enumOf(from, a);
-    const vm::EnumInfo* eb = enumOf(to, b);
-    if (!ea || !eb) return !ea && !eb;
-    return sameEnumValues(*ea, *eb);
-}
-
-/// The initial bytes of a variable (constants live in the data block with them).
-bool sameInitialBytes(const vm::Image& from, const vm::VarEntry& a, const vm::Image& to, const vm::VarEntry& b) {
-    if (a.size != b.size || a.offset + a.size > from.initialData.size() || b.offset + b.size > to.initialData.size()) return false;
-    return std::memcmp(from.initialData.data() + a.offset, to.initialData.data() + b.offset, a.size) == 0;
-}
-
-int64_t readInteger(const uint8_t* p, uint32_t size, bool isSigned) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, p, std::min<uint32_t>(size, 8));  // little-endian
-    if (isSigned && size < 8 && (bits >> (size * 8 - 1)) & 1) bits |= ~((uint64_t{1} << (size * 8)) - 1);
-    return static_cast<int64_t>(bits);
-}
-
-}  // namespace
 
 void Task::onlineChangeOutcome(const vm::Image* from, const vm::Image& to, std::vector<std::string>& reset, size_t* kept) {
     if (kept) *kept = 0;
     if (from) {
-        transfers(*from, to, &reset, kept);
+        vm::planTransfer(*from, to, &reset, kept);
         return;
     }
     // No program before: everything starts from its initial value
     for (const vm::VarEntry& v : to.vars) {
         if (!(v.flags & (vm::kVarExternal | vm::kVarConstant)) && v.path.find("__") == std::string::npos) reset.push_back(v.path);
-    }
-}
-
-Task::Plan Task::transfers(const vm::Image& from, const vm::Image& to, std::vector<std::string>* reset, size_t* kept) {
-    // A variable keeps its value when it has the same path and its type the same definition (tags
-    // excluded: their mirrors are filled by the next copy-in). Constants are part of the program:
-    // they always take the new program's values
-    Plan plan;
-    std::map<std::string, const vm::VarEntry*> before;
-    for (const vm::VarEntry& v : from.vars) {
-        if (!(v.flags & vm::kVarExternal)) before[v.path] = &v;
-    }
-    std::map<std::pair<std::string, std::string>, size_t> mapIndex;  // (old enum, new enum) → plan.maps
-    for (const vm::VarEntry& v : to.vars) {
-        if (v.flags & vm::kVarExternal) continue;
-        bool listed = v.path.find("__") == std::string::npos;  // standard library internals are not listed
-        auto it = before.find(v.path);
-        const vm::VarEntry* old = it == before.end() ? nullptr : it->second;
-        if (v.flags & vm::kVarConstant) {
-            if (listed && reset && (!old || !(old->flags & vm::kVarConstant) || !sameDefinition(from, *old, to, v) ||
-                                    !sameInitialBytes(from, *old, to, v))) {
-                reset->push_back(v.path);
-            }
-            continue;
-        }
-        if (old && !(old->flags & vm::kVarConstant)) {
-            if (sameDefinition(from, *old, to, v)) {
-                plan.copies.push_back({old->offset, v.offset, v.size});
-                if (listed && kept) ++*kept;
-                continue;
-            }
-            // An enumeration whose values changed: by name, when every old value still exists
-            const vm::EnumInfo* ea = enumOf(from, *old);
-            const vm::EnumInfo* eb = enumOf(to, v);
-            if (ea && eb && v.size <= 8 && old->size <= 8) {
-                auto key = std::make_pair(ea->name, eb->name);
-                auto found = mapIndex.find(key);
-                if (found == mapIndex.end()) {
-                    std::vector<std::pair<int64_t, int64_t>> map;
-                    for (const auto& [oldValue, oldName] : ea->values) {
-                        for (const auto& [newValue, newName] : eb->values) {
-                            if (st::toUpper(oldName) == st::toUpper(newName)) map.push_back({oldValue, newValue});
-                        }
-                    }
-                    size_t index = SIZE_MAX;
-                    if (map.size() == ea->values.size()) {
-                        index = plan.maps.size();
-                        plan.maps.push_back(std::move(map));
-                    }
-                    found = mapIndex.emplace(key, index).first;
-                }
-                if (found->second != SIZE_MAX) {
-                    plan.enums.push_back({old->offset, old->size, st::isSigned(static_cast<TypeKind>(old->kind)), v.offset,
-                                          v.size, found->second});
-                    if (listed && kept) ++*kept;
-                    continue;
-                }
-            }
-        }
-        if (listed && reset) reset->push_back(v.path);
-    }
-    return plan;
-}
-
-void Task::applyPlan(const Plan& plan, const uint8_t* from, uint8_t* to) {
-    for (const Transfer& t : plan.copies) std::memcpy(to + t.to, from + t.from, t.size);
-    for (const EnumTransfer& e : plan.enums) {
-        int64_t value = readInteger(from + e.from, e.fromSize, e.fromSigned);
-        for (const auto& [oldValue, newValue] : plan.maps[e.map]) {
-            if (oldValue != value) continue;
-            uint64_t bits = static_cast<uint64_t>(newValue);
-            std::memcpy(to + e.to, &bits, e.toSize);  // little-endian: the low bytes hold the value
-            break;
-        }
     }
 }
 
@@ -274,7 +173,7 @@ Task::LoadOutcome Task::load(std::shared_ptr<const vm::Image> image, std::string
     // still waiting for its cycle boundary); the swap checks that it still follows that one
     p->base = latestImage();
     if (p->base) {
-        p->transfers = transfers(*p->base, *image, &out.reset);
+        p->transfers = vm::planTransfer(*p->base, *image, &out.reset);
         out.replaced = true;
     } else {
         onlineChangeOutcome(nullptr, *image, out.reset);
@@ -302,10 +201,20 @@ void Task::swapPending() {
     }
     if (!p) return;
     if (machine_) {
+        // Monitoring writes still queued for the old program go into it first: they were answered as done, and
+        // the transfer below takes them over
+        {
+            std::lock_guard lock(mutex_);
+            for (const Write& w : writes_) {
+                if (w.image == program_) std::memcpy(machine_->data() + w.offset, w.bytes.data(), w.bytes.size());
+            }
+            // From here a write is refused ("the program changed meanwhile") rather than queued and then dropped
+            swapping_ = true;
+        }
         // Loaded twice within one cycle time: the transfers were computed for a program that never
         // ran. Compute them again for the one that did (a program swap, not the steady cycle path)
-        if (p->base != program_) p->transfers = transfers(*program_, *p->image, nullptr);
-        applyPlan(p->transfers, machine_->data(), p->machine->data());
+        if (p->base != program_) p->transfers = vm::planTransfer(*program_, *p->image);
+        vm::applyTransfer(p->transfers, machine_->data(), p->machine->data());
         // A warm continuation, not a start: unless the old program never ran a cycle since it started
         // (a first load over the template, a load after a restart) or nothing at all was taken over
         if (!machine_->firstCyclePending() && !p->transfers.empty()) p->machine->clearFirstCycle();
@@ -319,6 +228,7 @@ void Task::swapPending() {
     {
         std::lock_guard lock(mutex_);
         current_ = program_;
+        swapping_ = false;
         std::swap(stale, writes_);
         stats_.hasProgram = true;
         stats_.program = programName_;
@@ -372,9 +282,13 @@ bool Task::bind() {
     return true;
 }
 
-void Task::copyIn() {
-    if (bound_.empty()) return;
-    image_->readSlots(slots_, words_.data());
+bool Task::copyIn() {
+    if (bound_.empty()) return true;
+    // Checked like the copy-out: a tag that moved since the slots were bound would hand the program another
+    // tag's input, and what it builds from it (latches, counters) would outlive the refused outputs
+    while (!image_->readSlots(slots_, words_.data(), nullptr, boundTagsVersion_)) {
+        if (!bind()) return false;  // a tag the program uses is gone or changed type: F_BINDING
+    }
     std::copy(words_.begin(), words_.end(), inWords_.begin());
     uint8_t* d = machine_->data();
     uint64_t rejected = 0;
@@ -405,6 +319,7 @@ void Task::copyIn() {
         std::lock_guard lock(mutex_);
         stats_.nanRejected += rejected;
     }
+    return true;
 }
 
 void Task::copyOut() {
@@ -435,9 +350,11 @@ void Task::copyOut() {
         // that Modbus, OPC UA or an operator made during the cycle
         size_t n = b.slot.words;
         if (!std::equal(w, w + n, inWords_.data() + b.word)) {
-            mask_[i] = 1;
-            any = true;
+            mask_[i] = ProcessImage::kWriteSlot;
+        } else {
+            mask_[i] = ProcessImage::kAssignedSlot;  // writes nothing, but releases a tag that changed type for the links
         }
+        any = true;
     }
     // Refused (nothing written) when the tag table changed since bind or the PLC is in FAULT
     if (any) image_->writeSlots(slots_, words_.data(), mask_.data(), Origin::Program, boundTagsVersion_);
@@ -483,10 +400,11 @@ bool Task::cycleOnce(int64_t nowNs, Clock::time_point deadline) {
             std::swap(writes_, writesApplied_);  // no allocation or freeing here
         }
     }
-    copyIn();
+    if (!copyIn()) return false;
     vm::RunLimits limits;
     limits.budget = options_.budget;
     limits.deadline = deadline;
+    limits.cpuLimit = watchdog();  // processor time: a frozen or preempted process does not trip the watchdog
     vm::RunResult r = machine_->cycle(nowNs, limits);
     if (r.fault != vm::Fault::None) {
         recordFault(r);
@@ -523,9 +441,10 @@ void Task::recordLateness(double us) {
         uint64_t seen = 0;
         for (size_t i = 0; i < lateHistogram_.size(); i++) {
             seen += lateHistogram_[i];
-            if (seen >= want) return std::pow(2.0, static_cast<double>(i) / 4.0);
+            // The bucket's upper edge, but never above the largest lateness seen (it is in this bucket)
+            if (seen >= want) return std::min(std::pow(2.0, static_cast<double>(i) / 4.0), std::max(stats_.maxLateUs, us));
         }
-        return std::pow(2.0, 63.0 / 4.0);
+        return std::max(stats_.maxLateUs, us);
     };
     stats_.p50LateUs = percentile(0.5);
     stats_.p99LateUs = percentile(0.99);
@@ -626,8 +545,13 @@ void Task::stop() {
     wake_.notify_all();
     if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
     running_ = false;
-    std::vector<Write> queued;  // monitoring writes for this run are void after STOP (freed outside the lock)
+    std::vector<Write> queued;  // freed outside the locks
+    std::lock_guard control(machineMutex_);
     std::lock_guard lock(mutex_);
+    // Monitoring writes answered as done but not yet applied go in now: the machine is idle
+    for (const Write& w : writes_) {
+        if (machine_ && w.image == program_) std::memcpy(machine_->data() + w.offset, w.bytes.data(), w.bytes.size());
+    }
     stats_.running = false;
     std::swap(queued, writes_);
 }
@@ -710,6 +634,14 @@ Task::Snapshot Task::snapshot() const {
     return copy();
 }
 
+std::expected<void, std::string> Task::editStopped(const std::function<void(const vm::Image&, uint8_t*)>& edit) {
+    std::lock_guard control(machineMutex_);
+    if (running_) return std::unexpected("the task runs: its data is written between cycles (write())");
+    if (!machine_ || !program_) return std::unexpected("the task has no program");
+    edit(*program_, machine_->data());
+    return {};
+}
+
 std::expected<void, std::string> Task::write(const std::string& path, std::vector<uint8_t> bytes) {
     std::shared_ptr<const vm::Image> img = image();
     if (!img) return std::unexpected("the task has no program");
@@ -726,7 +658,7 @@ std::expected<void, std::string> Task::write(const std::string& path, std::vecto
         }
         std::vector<Write> applied;  // freed below, outside the lock
         std::lock_guard lock(mutex_);
-        if (current_ != img) return std::unexpected("the program changed meanwhile; read the variables again");
+        if (current_ != img || swapping_) return std::unexpected("the program changed meanwhile; read the variables again");
         std::swap(applied, writesApplied_);
         writes_.push_back({img, v.offset, std::move(bytes)});
         return {};

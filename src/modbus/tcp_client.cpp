@@ -65,8 +65,7 @@ std::expected<void, std::string> TcpClient::ensureConnected() {
                                    ? std::format("not connected to {}:{}", options_.host, options_.port)
                                    : stats_.lastError);
     }
-    auto sock = net::connectTcp(options_.host, options_.port, options_.timeout, keepWaiting_);
-    if (!sock) {
+    auto failed = [&](const std::string& message) -> std::expected<void, std::string> {
         if (keepWaiting_ && !keepWaiting_()) {
             lastFailure_ = Failure::Cancelled;
             return std::unexpected(std::string("cancelled"));
@@ -75,8 +74,21 @@ std::expected<void, std::string> TcpClient::ensureConnected() {
         if (failuresInRow_ >= kFailuresBeforeBackoff) retryAfter_ = Clock::now() + std::chrono::seconds(1);
         lastFailure_ = Failure::Transport;
         stats_.errors++;
-        stats_.lastError = sock.error();
-        return std::unexpected(sock.error());
+        stats_.lastError = message;
+        return std::unexpected(message);
+    };
+    // The name is looked up once and kept: a lookup takes seconds for a name nobody answers for, and
+    // every reconnect would wait for it again. It waits for the timeout at most and goes on in the
+    // background; the caller's interrupt hook is asked meanwhile (to stop, to keep its status honest)
+    if (endpoints_.empty()) {
+        auto found = resolver_.resolve(options_.host, options_.port, Clock::now() + options_.timeout, keepWaiting_);
+        if (!found) return failed(found.error());
+        endpoints_ = std::move(*found);
+    }
+    auto sock = net::connectTcp(endpoints_, options_.host, options_.port, options_.timeout, keepWaiting_);
+    if (!sock) {
+        endpoints_.clear();  // looked up again next time: the device may have another address now
+        return failed(sock.error());
     }
     socket_ = std::move(*sock);
     connects_++;
@@ -85,6 +97,7 @@ std::expected<void, std::string> TcpClient::ensureConnected() {
 
 std::expected<std::vector<uint8_t>, std::string> TcpClient::transact(const std::vector<uint8_t>& pdu) {
     stats_.requests++;
+    lastException_ = 0;
     for (int attempt = 0;; attempt++) {
         bool reused = static_cast<bool>(socket_);
         if (auto ok = ensureConnected(); !ok) return std::unexpected(ok.error());
@@ -95,6 +108,7 @@ std::expected<std::vector<uint8_t>, std::string> TcpClient::transact(const std::
         if (response) {
             failuresInRow_ = 0;  // the device answers (an exception is an answer too)
             lastFailure_ = Failure::None;
+            if (response->size() >= 2 && ((*response)[0] & 0x80)) lastException_ = (*response)[1];
             return response;
         }
         if (cancelled) {
@@ -154,6 +168,7 @@ std::expected<std::vector<uint8_t>, std::string> TcpClient::exchange(const std::
     std::vector<uint8_t> rx;
     bool received = false;
     std::optional<uint16_t> otherTid;  // an answer to another request: late, or a device that does not copy the id
+    std::string misfit;                // an answer with this request's id that is not for it (protocol or unit id)
     while (true) {
         if (rx.size() >= kMbapSize) {
             size_t frameSize = 6u + static_cast<size_t>((rx[4] << 8) | rx[5]);
@@ -162,11 +177,26 @@ std::expected<std::vector<uint8_t>, std::string> TcpClient::exchange(const std::
                 return std::unexpected(std::format("{}:{}: invalid response frame", options_.host, options_.port));
             }
             if (rx.size() >= frameSize) {
+                // The response's MBAP header copies the request's (Modbus Messaging on TCP/IP Implementation Guide
+                // 1.0b, 3.1.3): transaction id, protocol id 0 and unit id. Anything else is not this answer
                 uint16_t tid = static_cast<uint16_t>((rx[0] << 8) | rx[1]);
-                if (tid == transaction_) {
+                uint16_t protocol = static_cast<uint16_t>((rx[2] << 8) | rx[3]);
+                uint8_t unit = rx[6];
+                // Unit 0 and 248-255 address the TCP device itself, which may answer with its own id (1, 255): only the
+                // unit of a device behind a gateway (1-247, a serial slave address) must match
+                bool unitFits = unit == options_.unit || options_.unit == 0 || options_.unit > 247;
+                if (tid == transaction_ && protocol == 0 && unitFits) {
                     return std::vector<uint8_t>(rx.begin() + kMbapSize, rx.begin() + static_cast<std::ptrdiff_t>(frameSize));
                 }
-                otherTid = tid;
+                if (tid != transaction_) {
+                    otherTid = tid;
+                } else if (protocol != 0) {
+                    misfit = std::format("an answer with this request's transaction id but protocol id {} arrived (Modbus TCP is 0): "
+                                         "the device does not speak Modbus TCP on this port", protocol);
+                } else {
+                    misfit = std::format("an answer with this request's transaction id came from unit {}, not {}: set the link's "
+                                         "unit to the device's, or check the gateway's routing", unit, options_.unit);
+                }
                 rx.erase(rx.begin(), rx.begin() + static_cast<std::ptrdiff_t>(frameSize));
                 continue;
             }
@@ -182,7 +212,9 @@ std::expected<std::vector<uint8_t>, std::string> TcpClient::exchange(const std::
             // A device that answers every request with the same transaction id (some gateways send 0) looks
             // silent from here; the message says what did arrive, so the fault is found at the device
             std::string message = std::format("{}:{}: no response within {} ms", options_.host, options_.port, options_.timeout.count());
-            if (otherTid) {
+            if (!misfit.empty()) {
+                message += std::format(" ({})", misfit);
+            } else if (otherTid) {
                 message += std::format(" (an answer with transaction id {} arrived, this request's is {}: a late answer, or the device "
                                        "does not copy the transaction id of the request)", *otherTid, transaction_);
             }
@@ -226,6 +258,7 @@ std::expected<TcpClient::Identity, std::string> TcpClient::readIdentity(std::chr
     // Modbus Application Protocol 1.1b3, 6.21: request 2B 0E <read device id code 01: basic> <object id>;
     // response 2B 0E 01 <conformity> <more follows: 00 or FF> <next object id> <number of objects>, then each
     // object as <id> <length> <value>. A long answer continues ("more follows") at the next object id.
+    lastException_ = 0;
     if (auto ok = ensureConnected(); !ok) return std::unexpected(ok.error());
     auto saved = options_.timeout;
     // A given `timeout` bounds the whole identification, however many requests it takes: a link asks in the
@@ -258,6 +291,7 @@ std::expected<TcpClient::Identity, std::string> TcpClient::readIdentity(std::chr
         const std::vector<uint8_t>& r = *response;
         lastFailure_ = Failure::Device;
         if (r.size() >= 2 && r[0] == (fc::kEncapsulatedInterface | 0x80)) {
+            lastException_ = r[1];
             problem = r[1] == kIllegalFunction ? std::string("not supported (exception 1: illegal function)")
                                                : std::format("device returned exception {} ({})", r[1], exceptionText(r[1]));
             break;

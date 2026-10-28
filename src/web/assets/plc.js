@@ -40,6 +40,15 @@ function substituteText(tag) {
     return String(tag.substitute);
 }
 
+/// Forced tags keep their forced value in STOP and FAULT, where the others get their substitute value:
+/// "pump_run TRUE, valve 40". `value(name)` gives a tag's value, undefined when unknown.
+function forcedList(config, forced, value) {
+    const names = [...forced];
+    const type = name => (config.tags.find(t => t.name === name) || {}).type;
+    return names.slice(0, 6).map(n => value(n) === undefined ? n : `${n} ${formatValue(type(n), value(n))}`).join(', ')
+        + (names.length > 6 ? `, and ${names.length - 6} more` : '');
+}
+
 /// The device's address on its network: the one this page reached, else the first address of an
 /// interface that is up.
 function deviceIp(ctx) {
@@ -173,6 +182,7 @@ async function viewPlc(id, tab, sub, query) {
     function applyStatus(next) {
         plc = withDevice(next);
         if (plc.online !== false) ctx.lastSeen = Date.now();
+        else if (plc.device && plc.device.seen_ms) ctx.lastSeen = plc.device.seen_ms;  // what the fleet heard last
         setTitle(`${plcLabel(plc)}: ${TAB_LABELS[tab]}`);
         header.update();
         if (view.status) view.status(plc);
@@ -243,7 +253,9 @@ async function viewPlc(id, tab, sub, query) {
         },
         values: v => {
             for (const [name, value] of Object.entries(v.values || {})) ctx.values.set(name, value);
+            const was = [...ctx.forced].join();
             ctx.forced = new Set(v.forced || []);
+            if ([...ctx.forced].join() !== was) header.update();  // the fault box names what stays forced
             if (view.values) view.values(v);
         },
         offline: () => {
@@ -405,6 +417,7 @@ function plcHeader(ctx) {
         const lc = plc.last_change;
         const stoppedBy = !offline && !plc.running && !f && lc && /\bstop/i.test(lc.message || '') && lc.by
             ? `by ${byText(lc.by)}, ${formatWhen(lc.t_ms)}` : null;
+        // The 1-minute load average per core: runnable and waiting threads, not a busy percentage (1.00 = one per core)
         const cpu = info && info.cpu && info.cpu.load && info.cpu.cores ? (info.cpu.load[0] / info.cpu.cores) * 100 : null;
         const memTotal = info && info.memory ? (info.memory.limit_kb && info.memory.total_kb ? Math.min(info.memory.limit_kb, info.memory.total_kb) : info.memory.total_kb) : null;
         const mem = memTotal && info.memory.available_kb !== null ? ((memTotal - Math.min(info.memory.available_kb, memTotal)) / memTotal) * 100 : null;
@@ -438,7 +451,7 @@ function plcHeader(ctx) {
                 ['SimplePLC', info && info.software ? info.software.simpleplc : app.mode === 'device' ? app.version : null],
                 ['Device uptime', info && info.system && info.system.uptime_s !== null && info.system.uptime_s !== undefined ? formatAge(info.system.uptime_s * 1000) : null]])),
             h('section', null, h('h3', null, 'Workload'), kv([
-                ['CPU', offline ? null : meter(cpu, `${Math.round(cpu ?? 0)}${NBSP}%`, 100, 80)],
+                ['Load', offline ? null : meter(cpu, `${((cpu ?? 0) / 100).toFixed(2)} per core`, 100, 80)],
                 ['Memory', offline ? null : meter(mem, `${Math.round(mem ?? 0)}${NBSP}%`, 100, 90)],
                 ['Temperature', offline ? null : temp === null || temp === undefined ? h('span', { class: 'muted' }, 'Not reported')
                     : meter(temp, `${Math.round(temp)}${NBSP}°C`, 85, 70, 80, 80)]])));
@@ -446,7 +459,7 @@ function plcHeader(ctx) {
 
     function updateFault(plc) {
         const f = !ctx.offline && plc.state === 'fault' ? plc.fault : null;
-        const key = f ? `${f.at}|${f.code}|${f.line}` : '';
+        const key = f ? `${f.at}|${f.code}|${f.line}|${[...ctx.forced].join()}` : '';
         if (key === faultKey) return;
         faultKey = key;
         faultBox.hidden = !f;
@@ -454,14 +467,17 @@ function plcHeader(ctx) {
         const where = faultWhere(f);
         const showLine = f.line > 0 && faultInProgram(f);
         const config = plc.config;
-        const substitute = config.tags.filter(t => substituteText(t) !== null);
+        const withSubstitute = config.tags.filter(t => substituteText(t) !== null);
+        const substitute = withSubstitute.filter(t => !ctx.forced.has(t.name));
         const sent = new Set(config.links.flatMap(l => l.write.map(m => m.tag)));
         const sentSubstitute = [...new Set(substitute.filter(t => sent.has(t.name)).map(t => config.links.find(l => l.write.some(m => m.tag === t.name)).name))];
-        const outputs = substitute.length === 0 ? 'The program stopped. No tag has a substitute value, so every output kept its last value.'
+        const outputs = withSubstitute.length === 0 ? 'The program stopped. No tag has a substitute value, so every output kept its last value.'
+            : substitute.length === 0 ? 'The program stopped. Every tag with a substitute value is forced, so none of them changed.'
             : `The program stopped. Outputs went to their substitute values: ${substitute.slice(0, 6).map(t => `${t.name} ${substituteText(t)}`).join(', ')}${substitute.length > 6 ? `, and ${substitute.length - 6} more` : ''}${sentSubstitute.length ? `, and ${sentSubstitute.length === 1 ? `link ${sentSubstitute[0]} wrote them to its device` : 'the links wrote them to their devices'}` : ''}.`;
         fill(faultBox,
             h('p', { class: 'message' }, h('strong', null, f.code), ` ${sentence(f.message)} in task ${f.task}${where ? `, ${where}` : ''}, cycle ${(f.cycle || 0).toLocaleString('en-US')}${f.at ? `, at ${formatTime(f.at)}` : ''}.`),
             h('p', { class: 'muted' }, `${outputs} Modbus and OPC UA keep serving.`),
+            ctx.forced.size ? h('p', { class: 'is-attn' }, `Forced values stay forced: ${forcedList(config, ctx.forced, n => ctx.values.get(n))}.`) : null,
             h('div', { class: 'actions' },
                 showLine ? h('a', { class: 'btn btn-primary', href: `#/plc/${enc(id)}/program` }, `Show line ${f.line}`) : null,
                 isAdmin() ? h('button', { class: 'btn', type: 'button', onclick: () => restartDialog(ctx, 'warm') }, 'Warm restart…') : null,
@@ -498,9 +514,10 @@ function plcHeader(ctx) {
         offlineNote.hidden = !ctx.offline;
         if (ctx.offline) {
             const who = app.mode === 'fleet' ? 'The fleet has' : 'This page has';
-            setText(offlineNote, ctx.lastSeen
+            const why = plc.device && plc.device.error ? ` ${sentence(plc.device.error)}.` : '';
+            setText(offlineNote, (ctx.lastSeen
                 ? `${who} not reached ${plc.id} since ${formatTime(ctx.lastSeen)}. The page shows what it reported then.`
-                : `${who} not reached ${plc.id} since it opened.`);
+                : `${who} not reached ${plc.id} since it opened.`) + why);
         }
         // Nothing can be done to a PLC that does not answer: the buttons leave and come back with it
         const fault = plc.state === 'fault';
@@ -524,7 +541,7 @@ async function runOrStop(ctx) {
     const plc = ctx.plc;
     if (plc.state === 'fault') return restartDialog(ctx, 'warm');
     if (plc.running) {
-        if (!(await confirmStop(plc))) return;
+        if (!(await confirmStop(plc, ctx.forced))) return;
         try {
             ctx.applyStatus(await api('POST', `/plcs/${enc(plc.id)}/stop`));
         } catch (err) {
@@ -551,20 +568,22 @@ async function startPlc(ctx, how) {
     }
 }
 
-/// Asks before STOP: names the PLC and the outputs that get their substitute value.
-async function confirmStop(plc) {
+/// Asks before STOP: names the PLC, the outputs that get their substitute value and the forced ones that do not.
+async function confirmStop(plc, forced) {
     const config = plc.config;
     let values = {};
     try {
         values = await api('GET', `/plcs/${enc(plc.id)}/values`);
     } catch {}
     const label = plcLabel(plc);
-    const substitute = config.tags.filter(t => substituteText(t) !== null);
+    const withSubstitute = config.tags.filter(t => substituteText(t) !== null);
+    const substitute = withSubstitute.filter(t => !forced.has(t.name));
     const sendingLinks = config.links.filter(l => l.write.some(m => substitute.some(t => t.name === m.tag)));
     const body = [];
     let lead;
     if (substitute.length === 0) {
-        lead = 'The program stops. No tag has a substitute value, so every output keeps its last value.';
+        lead = withSubstitute.length === 0 ? 'The program stops. No tag has a substitute value, so every output keeps its last value.'
+            : 'The program stops. Every tag with a substitute value is forced, so none of them changes.';
         body.push(h('p', { class: 'secondary' }, 'Modbus and OPC UA keep serving, and links keep polling.'));
     } else {
         lead = `The program stops. ${substitute.length === 1 ? 'This output goes to its substitute value' : `These ${substitute.length} outputs go to their substitute values`}${sendingLinks.length
@@ -578,6 +597,10 @@ async function confirmStop(plc) {
                 h('td', null, h('strong', null, substituteText(t))))))));
         if (substitute.length > 8) body.push(h('p', { class: 'secondary' }, `And ${substitute.length - 8} more.`));
         body.push(h('p', { class: 'secondary' }, 'Every other tag keeps its value. Modbus and OPC UA keep serving.'));
+    }
+    if (forced.size) {
+        body.push(h('p', null, h('strong', null, 'Forced values stay forced in STOP: '),
+            `${forcedList(config, forced, n => values[n])}. Release them to give them their substitute values.`));
     }
     return dialog(`Stop ${label}?`, close => dialogForm({
         title: `Stop ${label}?`, lead, body,
@@ -610,7 +633,7 @@ async function restartDialog(ctx, preset) {
             choice('cold', 'Cold restart', coldText)));
     } else {
         body.push(h('p', null, coldText));
-        const substitute = config.tags.filter(t => substituteText(t) !== null);
+        const substitute = config.tags.filter(t => substituteText(t) !== null && !ctx.forced.has(t.name));
         if (substitute.length) body.push(h('p', { class: 'secondary' }, `While the programs load, outputs go to their substitute values: ${substitute.slice(0, 6).map(t => `${t.name} ${substituteText(t)}`).join(', ')}${substitute.length > 6 ? ', …' : ''}.`));
     }
     body.push(h('p', { class: 'secondary' }, 'Links, Modbus and OPC UA keep running.'));
@@ -645,7 +668,8 @@ async function releaseAllForces(ctx) {
     const label = plcLabel(plc);
     const ok = await dialog('Release all forces', close => dialogForm({
         title: `Release ${count === 1 ? 'the forced value' : `${count} forced values`} of ${label}?`,
-        lead: 'Each value goes back to its writer at once: the program, a link or the clients.',
+        lead: plc.running ? 'Each value goes back to its writer at once: the program, a link or the clients.'
+            : 'The program is not running: a tag with a substitute value gets it at once; the others keep the forced value until something writes them.',
         body: [
             names.length ? h('table', { class: 'data data-compact' },
                 h('thead', null, h('tr', null, h('th', null, 'Tag'), h('th', null, 'Forced'), h('th', { class: 'hide-sm' }, 'Written by'))),
@@ -1202,12 +1226,11 @@ async function tabDiagnostics(ctx) {
         const dev = d.device, sys = d.system, cpu = d.cpu, mem = d.memory, proc = d.process, sw = d.software;
         const memTotal = mem.limit_kb && mem.total_kb ? Math.min(mem.limit_kb, mem.total_kb) : mem.total_kb;
         const clockSkew = sys.time_ms ? Math.round((sys.time_ms - Date.now()) / 1000) : 0;
-        const busy = cpu.load && cpu.cores ? Math.round((cpu.load[0] / cpu.cores) * 100) : null;
         fill(deviceBox, dl([
             ['Host name', dev.hostname],
             ['Model', dev.model],
             ['Runs in', dev.container ? `A ${dev.container} container` : 'The operating system directly'],
-            ['CPU', `${cpu.model ? `${cpu.model}, ` : ''}${cpu.cores} cores${busy !== null ? `, ${busy}${NBSP}% busy` : ''}`],
+            ['CPU', `${cpu.model ? `${cpu.model}, ` : ''}${cpu.cores} cores`],
             ['Load', cpu.load ? `${cpu.load.map(x => x.toFixed(2)).join(', ')} (1, 5 and 15 minutes)` : null],
             ['Temperature', cpu.temperature_c !== null && cpu.temperature_c !== undefined
                 ? [h('span', { class: cpu.temperature_c >= 80 ? 'is-fault' : cpu.temperature_c >= 70 ? 'is-attn' : '' }, `${cpu.temperature_c.toFixed(1)}${NBSP}°C`), ' ', h('span', { class: 'muted' }, '(throttles at 80 °C)')]
@@ -1275,6 +1298,14 @@ function segmented(options, current, onChange, label) {
 /// What a settings change does to the tasks. The PLC stops and restarts tasks when the task list,
 /// a task's name, program, enabled, priority or watchdog, or real-time scheduling changes (only the
 /// interval changes in place). Returns the affected tasks with the reason, or [].
+/// A setting as the form gives it equals the configuration's: objects key by key (the form's keys), a
+/// missing configuration value as the form's empty default.
+function sameSetting(a, b) {
+    if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => sameSetting(x, b[i]));
+    if (a && typeof a === 'object') return !!b && typeof b === 'object' && Object.keys(a).every(k => sameSetting(a[k], b[k]));
+    return a === b || ((b === undefined || b === null) && (a === '' || a === 0));
+}
+
 function taskRestarts(before, after) {
     const old = new Map(before.tasks.map(t => [t.name, t]));
     const out = [];
@@ -1349,9 +1380,23 @@ function tabSettings(ctx) {
             device: { unit_id: num('unit_id'), vendor: value('vendor').value.trim(), product_code: value('product_code').value.trim(), model: value('model').value.trim() },
             tasks,
         };
-        if (patch.image_size !== config.image_size) {
-            if (!(await confirmDialog(`Change the process image of ${plcLabel(ctx.plc)}?`,
-                `Changing the image size from ${config.image_size} to ${patch.image_size} entries restarts the PLC and resets every value to 0.`, 'Save and restart', true))) return;
+        // Only what changed: the PLC records a change with the keys it gets, and a save without changes is none
+        const before = { ...config, tasks: config.tasks.map(t => ({ name: t.name, program: t.program, cycle_ms: t.cycle_ms,
+            priority: t.priority || 0, watchdog_ms: t.watchdog_ms || 0, enabled: t.enabled !== false })) };
+        const changes = Object.fromEntries(Object.entries(patch).filter(([k, v]) => !sameSetting(v, before[k])));
+        if (!Object.keys(changes).length) {
+            showProblems(problems, null);
+            toast('Nothing to save: the settings are as they were');
+            return;
+        }
+        if (patch.image_size !== config.image_size || patch.id !== config.id) {
+            // Both reopen the PLC with a new process image, as at power-up
+            const what = [patch.id !== config.id ? `the id from ${config.id} to ${patch.id}` : null,
+                patch.image_size !== config.image_size ? `the image size from ${config.image_size} to ${patch.image_size} entries` : null].filter(Boolean).join(' and ');
+            if (!(await confirmDialog(`Restart ${plcLabel(ctx.plc)}?`, [
+                h('p', null, `Changing ${what} restarts the PLC as at power-up: tags start from 0 and variables from their initial values, except what retentive memory holds. Forced values are released.`),
+                h('p', { class: 'secondary' }, 'Modbus, OPC UA and fleet clients reconnect.'),
+            ], 'Save and restart', true))) return;
         } else {
             // Tasks restart (STOP, then RUN) for these changes: say which, and what that does
             const restarts = taskRestarts({ ...config, tasks: config.tasks }, { ...patch, tasks });
@@ -1371,14 +1416,14 @@ function tabSettings(ctx) {
                     h('p', null, missing.length === 1 ? `There is no program named ${missing[0]}.` : `There are no programs named ${missing.join(', ')}.`),
                     h('p', { class: 'secondary' }, 'Create them from the empty template? Check the spelling first: the task would run an empty program.'),
                 ], missing.length === 1 ? 'Create the program' : 'Create the programs'))) return;
-                patch.create = true;
+                changes.create = true;
             }
         } catch (err) {
             showProblems(problems, err);
             return;
         }
         try {
-            const saved = await configRequest('PATCH', `/plcs/${enc(ctx.plc.id)}`, patch, version,
+            const saved = await configRequest('PATCH', `/plcs/${enc(ctx.plc.id)}`, changes, version,
                 { what: 'The settings', onReload: () => route() });
             if (saved === null) return;
             showProblems(problems, null);
@@ -1403,7 +1448,7 @@ function tabSettings(ctx) {
                 fld('name', 'Name', config.name, { width: 'w-md' }),
                 fld('id', 'Id', config.id, { width: 'w-sm' }),
                 fld('description', 'Description', config.description, { style: 'flex:1 1 280px' })),
-            h('p', { class: 'secondary' }, 'The id names this PLC to the fleet, in OPC UA and in agents’ tools: lowercase letters, digits, - and _, starting with a letter, at most 32 characters. Changing it reconnects their clients.')]),
+            h('p', { class: 'secondary' }, 'The id names this PLC to the fleet, in OPC UA and in agents’ tools: lowercase letters, digits, - and _, starting with a letter, at most 32 characters. Changing it restarts the PLC (retentive memory is kept) and reconnects their clients.')]),
         row('Tasks', [
             h('div', { class: 'table-wrap' }, h('table', { class: 'data data-compact', id: 'st-tasks' },
                 h('thead', null, h('tr', null, h('th', null, 'Task'), h('th', null, 'Program'), h('th', null, 'Cycle time'), h('th', { class: 'hide-sm' }, 'Priority'), h('th', null, 'Enabled'), h('th'))),

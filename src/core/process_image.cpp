@@ -41,6 +41,7 @@ ProcessImage::ProcessImage(uint32_t size) : size_(size) {
         area.origin.assign(size, Origin::None);
         area.forced.assign(size, 0);
         area.stale.assign(size, 0);
+        area.awaiting.assign(size, 0);
     }
 }
 
@@ -66,6 +67,7 @@ void ProcessImage::read(Area area, uint32_t address, std::span<uint16_t> out) co
 
 void ProcessImage::writeLocked(Area area, uint32_t address, uint16_t value, Origin origin) {
     AreaData& d = data(area);
+    d.awaiting[address] = 0;  // somebody gave the entry a value (a forced one stands for the operator's)
     if (d.forced[address] && origin != Origin::Force) return;
     if (isBitArea(area)) value = value != 0 ? 1 : 0;
     d.origin[address] = origin;
@@ -151,63 +153,75 @@ void ProcessImage::readSlots(std::span<const Slot> slots, uint16_t* out, Origin*
     }
 }
 
+bool ProcessImage::readSlots(std::span<const Slot> slots, uint16_t* out, Origin* origins, uint64_t tagsVersion,
+                             uint8_t* awaiting) const {
+    std::lock_guard lock(mutex_);
+    if (!slotsCurrentLocked(tagsVersion)) return false;
+    for (const Slot& s : slots) {
+        const AreaData& d = data(s.area);
+        uint8_t a = 0;
+        for (uint8_t w = 0; w < s.words; w++) {
+            *out++ = d.values[s.address + w];
+            a |= d.awaiting[s.address + w];
+        }
+        if (origins) *origins++ = d.origin[s.address];
+        if (awaiting) *awaiting++ = a;
+    }
+    return true;
+}
+
 bool ProcessImage::writeSlots(std::span<const Slot> slots, const uint16_t* values, const uint8_t* mask,
                               Origin origin, uint64_t tagsVersion) {
     std::lock_guard lock(mutex_);
-    if (tagsVersion_.load() != tagsVersion || (origin == Origin::Program && faulted_.load())) return false;
+    if (!slotsCurrentLocked(tagsVersion) || (origin == Origin::Program && faulted_.load())) return false;
     for (size_t i = 0; i < slots.size(); i++) {
         const Slot& s = slots[i];
-        if (mask[i]) {
+        if (mask[i] == kWriteSlot) {
             for (uint8_t w = 0; w < s.words; w++) writeLocked(s.area, s.address + w, values[w], origin);
+        } else if (mask[i] == kAssignedSlot) {
+            for (uint8_t w = 0; w < s.words; w++) data(s.area).awaiting[s.address + w] = 0;
         }
         values += s.words;
     }
     return true;
 }
 
-void ProcessImage::enterFault() {
-    std::shared_ptr<const std::vector<TagDef>> snapshot;
-    {
-        std::lock_guard lock(mutex_);
-        snapshot = tags_;
-    }
-    // Encoded outside the lock (validated when the tags were set); written under one lock
+void ProcessImage::enterSubstitutes(bool fault) {
+    // Encoded outside the lock (validated when the tags were set), written under one lock, against the very table
+    // they were encoded for: a table change in between would put them at addresses the tags have left
     std::vector<std::pair<const TagDef*, std::array<uint16_t, 2>>> values;
-    for (const TagDef& t : *snapshot) {
-        std::array<uint16_t, 2> w{};
-        if (t.substitute && !encodeTagValue(t.type, *t.substitute, w.data())) values.push_back({&t, w});
-    }
-    std::lock_guard lock(mutex_);
-    faulted_ = true;  // before the values: no program write can come between them
-    for (const auto& [t, w] : values) {
-        if (!contains(t->address, tagWidth(t->type))) continue;
-        for (uint32_t i = 0; i < tagWidth(t->type); i++) writeLocked(t->area, t->address + i, w[i], Origin::Substitute);
+    while (true) {
+        std::shared_ptr<const std::vector<TagDef>> snapshot;
+        {
+            std::lock_guard lock(mutex_);
+            snapshot = tags_;
+        }
+        values.clear();
+        for (const TagDef& t : *snapshot) {
+            std::array<uint16_t, 2> w{};
+            if (t.substitute && !encodeTagValue(t.type, *t.substitute, w.data())) values.push_back({&t, w});
+        }
+        std::lock_guard lock(mutex_);
+        if (tags_ != snapshot) continue;  // changed meanwhile: encode for the new one
+        // The flag before the values: no program write can come between them
+        if (fault) faulted_ = true;
+        else stopped_ = true;
+        for (const auto& [t, w] : values) {
+            if (!contains(t->address, tagWidth(t->type))) continue;
+            for (uint32_t i = 0; i < tagWidth(t->type); i++) writeLocked(t->area, t->address + i, w[i], Origin::Substitute);
+        }
+        return;
     }
 }
+
+void ProcessImage::enterFault() { enterSubstitutes(true); }
 
 void ProcessImage::clearFault() {
     std::lock_guard lock(mutex_);
     faulted_ = false;
 }
 
-void ProcessImage::enterSafeState() {
-    std::shared_ptr<const std::vector<TagDef>> snapshot;
-    {
-        std::lock_guard lock(mutex_);
-        snapshot = tags_;
-    }
-    std::vector<std::pair<const TagDef*, std::array<uint16_t, 2>>> values;
-    for (const TagDef& t : *snapshot) {
-        std::array<uint16_t, 2> w{};
-        if (t.substitute && !encodeTagValue(t.type, *t.substitute, w.data())) values.push_back({&t, w});
-    }
-    std::lock_guard lock(mutex_);
-    stopped_ = true;
-    for (const auto& [t, w] : values) {
-        if (!contains(t->address, tagWidth(t->type))) continue;
-        for (uint32_t i = 0; i < tagWidth(t->type); i++) writeLocked(t->area, t->address + i, w[i], Origin::Substitute);
-    }
-}
+void ProcessImage::enterSafeState() { enterSubstitutes(false); }
 
 void ProcessImage::leaveSafeState() {
     std::lock_guard lock(mutex_);
@@ -255,12 +269,69 @@ std::vector<std::string> ProcessImage::setTags(std::vector<TagDef> tags, std::ve
     std::vector<Moved> changes;
     std::shared_ptr<const std::vector<TagDef>> old;  // released after the lock
     std::unordered_map<std::string, size_t> oldIndex;
-    {
+    // A tag that moved with its type takes its value along: read from the old entries before anything is written
+    // (tags may swap places, or move onto their own words), written before the moved forces are set
+    struct Transfer {
+        const TagDef* tag;
+        Area fromArea;
+        uint32_t from;
+        uint16_t words[2];
+        Origin origins[2];
+    };
+    std::vector<Transfer> transfers;
+    std::vector<const TagDef*> left;          // old tags that moved, changed type or are gone: the entries they had
+    std::vector<const TagDef*> retyped;       // tags that changed type: their entries hold no value of the new type
+    std::vector<const TagDef*> added;         // tags that are new
+    std::vector<const TagDef*> resubstitute;  // tags whose substitute value is new or changed
+    while (true) {
+        // What the change does, worked out against the current table outside the lock (and again when another
+        // change came first): a tag that moved, changed type or is gone voids the slots resolved before it; a
+        // change of descriptions, substitute values or retain flags, or a new tag, leaves them valid
+        std::shared_ptr<const std::vector<TagDef>> current;
+        {
+            std::lock_guard lock(mutex_);
+            current = tags_;
+        }
+        if (*fresh == *current) return {};
+        transfers.clear();
+        left.clear();
+        retyped.clear();
+        added.clear();
+        resubstitute.clear();
+        bool layoutChanged = false;
+        std::vector<uint8_t> known(fresh->size(), 0);
+        for (const TagDef& before : *current) {
+            auto it = index.find(before.name);
+            if (it == index.end()) {
+                layoutChanged = true;
+                left.push_back(&before);
+                continue;
+            }
+            known[it->second] = 1;
+            const TagDef& after = (*fresh)[it->second];
+            if (after.substitute && after.substitute != before.substitute) resubstitute.push_back(&after);
+            if (after.area == before.area && after.address == before.address && after.type == before.type) continue;
+            layoutChanged = true;
+            left.push_back(&before);
+            if (after.type == before.type) transfers.push_back({&after, before.area, before.address, {0, 0}, {Origin::None, Origin::None}});
+            else retyped.push_back(&after);
+        }
+        for (size_t i = 0; i < fresh->size(); i++) {
+            if (!known[i]) added.push_back(&(*fresh)[i]);
+        }
+
         std::lock_guard lock(mutex_);
-        if (*fresh == *tags_) return {};
+        if (tags_ != current) continue;
         old = std::exchange(tags_, std::move(fresh));
         oldIndex = std::exchange(tagIndex_, std::move(index));
         tagsVersion_.fetch_add(1);
+        if (layoutChanged) layoutVersion_ = tagsVersion_.load();
+        for (Transfer& t : transfers) {
+            for (uint32_t w = 0; w < tagWidth(t.tag->type); w++) {
+                t.words[w] = data(t.fromArea).values[t.from + w];
+                t.origins[w] = data(t.fromArea).origin[t.from + w];
+            }
+        }
 
         // Forces follow their tags (an operator forced a tag, not an address): a tag that moved takes
         // its force along; the force of a tag that is gone or has another type is released
@@ -284,6 +355,8 @@ std::vector<std::string> ProcessImage::setTags(std::vector<TagDef> tags, std::ve
                 continue;
             }
             if (before->area == after->area && before->address == after->address) continue;
+            // The force is on one of the tag's entries (force() sees to it): it keeps its place in the tag
+            if (f.area != before->area || f.address < before->address || f.address - before->address >= tagWidth(before->type)) continue;
             uint32_t offset = f.address - before->address;
             moves.push_back({i, after->area, after->address + offset, data(f.area).values[f.address]});
         }
@@ -306,6 +379,21 @@ std::vector<std::string> ProcessImage::setTags(std::vector<TagDef> tags, std::ve
             data(f.area).forced[f.address] = 0;
             freed.push_back({f.area, f.address, {}});  // the tag left it: whichever tag covers it now
         }
+        // The entries a tag left keep their value, but nobody wrote it for whatever has them next (another tag
+        // now or later): it waits for a write. A forced entry holds the operator's value
+        auto awaitWrite = [&](Area area, uint32_t address, uint32_t width) {
+            AreaData& d = data(area);
+            for (uint32_t w = 0; w < width; w++) {
+                if (d.forced[address + w]) continue;
+                d.awaiting[address + w] = 1;
+                d.origin[address + w] = Origin::None;
+            }
+        };
+        for (const TagDef* t : left) awaitWrite(t->area, t->address, tagWidth(t->type));
+        // The values of the tags that moved, where the tags are now (an entry forced there keeps its forced value)
+        for (const Transfer& t : transfers) {
+            for (uint32_t w = 0; w < tagWidth(t.tag->type); w++) writeLocked(t.tag->area, t.tag->address + w, t.words[w], t.origins[w]);
+        }
         for (const Move& m : moves) {
             ForceEntry& f = forced_[m.entry];
             changes.push_back({f.tag, f.area, m.area, f.address, m.address, false});
@@ -313,6 +401,16 @@ std::vector<std::string> ProcessImage::setTags(std::vector<TagDef> tags, std::ve
             f.address = m.address;
             data(m.area).forced[m.address] = 1;
             writeLocked(m.area, m.address, m.value, Origin::Force);
+        }
+        // A tag that changed type holds no value of it (its force, released above, held the old type's bits). A new
+        // tag holds nothing written for it where something had written its entries; entries nothing has written since
+        // power-up are as they were then
+        for (const TagDef* t : retyped) awaitWrite(t->area, t->address, tagWidth(t->type));
+        for (const TagDef* t : added) {
+            const AreaData& d = data(t->area);
+            bool written = false;
+            for (uint32_t w = 0; w < tagWidth(t->type); w++) written = written || d.origin[t->address + w] != Origin::None;
+            if (written) awaitWrite(t->area, t->address, tagWidth(t->type));
         }
         for (const Freed& e : freed) {
             if (!data(e.area).forced[e.address]) applySubstituteLocked(e.area, e.address, e.tag);
@@ -333,6 +431,18 @@ std::vector<std::string> ProcessImage::setTags(std::vector<TagDef> tags, std::ve
         }
         forced_.resize(kept);
         if (!releases.empty() || !moves.empty()) forcesVersion_.fetch_add(1);
+        // STOP and FAULT hold the outputs at their substitute values: also a tag that is new, has another type, or a
+        // new substitute value (a tag that moved with its substitute value took its value along; forced entries stay)
+        if (stopped_.load() || faulted_.load()) {
+            for (const auto* list : {&retyped, &added, &resubstitute}) {
+                for (const TagDef* t : *list) {
+                    uint16_t words[2] = {0, 0};
+                    if (!t->substitute || encodeTagValue(t->type, *t->substitute, words)) continue;  // validated: cannot fail
+                    for (uint32_t w = 0; w < tagWidth(t->type); w++) writeLocked(t->area, t->address + w, words[w], Origin::Substitute);
+                }
+            }
+        }
+        break;
     }
     if (forceChanges) {
         for (const Moved& c : changes) {
@@ -471,11 +581,68 @@ std::expected<void, std::string> ProcessImage::writeTags(
     return std::unexpected(std::format("tag '{}' changed while it was written", problem));
 }
 
+std::optional<TagSample> ProcessImage::sampleTag(const std::string& name) const {
+    std::lock_guard lock(mutex_);
+    auto it = tagIndex_.find(name);
+    if (it == tagIndex_.end()) return std::nullopt;
+    const TagDef& tag = (*tags_)[it->second];
+    return TagSample{tag.type, readTagLocked(tag), data(tag.area).stale[tag.address] != 0};
+}
+
+TagWrite ProcessImage::writeClientTag(const std::string& name, TagType type, double value, Origin origin) {
+    // Encoded for the type the client was given, before the lock; written only if the tag still has it
+    uint16_t words[2] = {0, 0};
+    if (encodeTagValue(type, value, words)) return TagWrite::Refused;
+    std::lock_guard lock(mutex_);
+    auto it = tagIndex_.find(name);
+    if (it == tagIndex_.end()) return TagWrite::UnknownTag;
+    const TagDef& tag = (*tags_)[it->second];
+    if (tag.type != type) return TagWrite::OtherType;
+    if (!isClientWritable(tag.area)) return TagWrite::ReadOnly;
+    for (uint32_t i = 0; i < tagWidth(tag.type); i++) writeLocked(tag.area, tag.address + i, words[i], origin);
+    return TagWrite::Written;
+}
+
 void ProcessImage::force(Area area, uint32_t address, uint16_t value, std::string_view tag) {
     check(address, 1);
-    std::string owner(tag);
     // Forcing is an operator's action, not the cycle path: the few allocations under the lock are fine
     std::lock_guard lock(mutex_);
+    forceLocked(area, address, value, std::string(tag));
+}
+
+bool ProcessImage::forceTag(const TagDef& tag, const uint16_t* words) {
+    std::lock_guard lock(mutex_);
+    // The tag as the caller found it: moved or changed meanwhile, its entries may be another tag's now
+    auto it = tagIndex_.find(tag.name);
+    if (it == tagIndex_.end()) return false;
+    const TagDef& now = (*tags_)[it->second];
+    if (now.area != tag.area || now.address != tag.address || now.type != tag.type) return false;
+    for (uint32_t i = 0; i < tagWidth(tag.type); i++) forceLocked(tag.area, tag.address + i, words[i], tag.name);
+    return true;
+}
+
+bool ProcessImage::forceTags(const std::vector<std::pair<TagDef, std::array<uint16_t, 2>>>& tags) {
+    std::lock_guard lock(mutex_);
+    // All of them as the caller found them, or none is forced: one that moved meanwhile has another tag's entries
+    for (const auto& [tag, words] : tags) {
+        auto it = tagIndex_.find(tag.name);
+        if (it == tagIndex_.end()) return false;
+        const TagDef& now = (*tags_)[it->second];
+        if (now.area != tag.area || now.address != tag.address || now.type != tag.type) return false;
+    }
+    for (const auto& [tag, words] : tags) {
+        for (uint32_t i = 0; i < tagWidth(tag.type); i++) forceLocked(tag.area, tag.address + i, words[i], tag.name);
+    }
+    return true;
+}
+
+void ProcessImage::forceLocked(Area area, uint32_t address, uint16_t value, std::string owner) {
+    if (!owner.empty()) {
+        // Only a tag that covers the entry owns its force (it is moved with that tag)
+        auto it = tagIndex_.find(owner);
+        const TagDef* t = it != tagIndex_.end() ? &(*tags_)[it->second] : nullptr;
+        if (!t || t->area != area || address < t->address || address - t->address >= tagWidth(t->type)) owner.clear();
+    }
     if (owner.empty()) {
         if (const TagDef* t = coveringTagLocked(area, address)) owner = t->name;
     }
@@ -552,6 +719,12 @@ bool ProcessImage::isStale(Area area, uint32_t address) const {
     check(address, 1);
     std::lock_guard lock(mutex_);
     return data(area).stale[address] != 0;
+}
+
+bool ProcessImage::awaitingWrite(Area area, uint32_t address) const {
+    check(address, 1);
+    std::lock_guard lock(mutex_);
+    return data(area).awaiting[address] != 0;
 }
 
 bool ProcessImage::isForced(Area area, uint32_t address) const {

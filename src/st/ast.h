@@ -57,8 +57,9 @@ struct IntLit : Expr {
     uint64_t value;  ///< magnitude; a leading '-' is a Unary node
 };
 struct RealLit : Expr {
-    RealLit(SourceLoc l, double v) : Expr(ExprKind::RealLit, l), value(v) {}
-    double value;
+    RealLit(SourceLoc l, double v, std::string t = {}) : Expr(ExprKind::RealLit, l), value(v), text(std::move(t)) {}
+    double value;      ///< as LREAL (correctly rounded)
+    std::string text;  ///< the digits as written ('_' removed): a REAL is rounded once from them, not through LREAL
 };
 struct BoolLit : Expr {
     BoolLit(SourceLoc l, bool v) : Expr(ExprKind::BoolLit, l), value(v) {}
@@ -145,6 +146,7 @@ struct Convert : Expr {
     ExprPtr operand;
     bool implicit;
     bool truncate = false;  ///< *_TRUNC_* / TRUNC: toward zero instead of to nearest
+    bool saturate = false;  ///< ULINT → LINT of a position, index or selector: 2^63 and more become the largest LINT
 };
 
 // ───────────── Statements ─────────────

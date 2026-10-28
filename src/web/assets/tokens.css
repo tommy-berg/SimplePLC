@@ -55,8 +55,8 @@
     --scrim: light-dark(rgb(0 0 0 / 0.28), rgb(0 0 0 / 0.6));
 
     /* State: the only colours in the panel */
-    --state-run: light-dark(#1f883d, #3fb950);   /* Running, Up, link OK */
-    --state-attn: light-dark(#9a6700, #d29922);  /* Forced, exceeded cycles, not secured */
+    --state-run: light-dark(#1a7f37, #3fb950);   /* Running, Up, link OK (4.5:1 on --hover too) */
+    --state-attn: light-dark(#8a5d00, #d29922);  /* Forced, exceeded cycles, not secured */
     --state-fault: light-dark(#cf222e, #f85149); /* Fault, a problem in the program, a link down (BF) */
     --state-off: light-dark(#6b6b6b, #8f8f8f);   /* Stopped, Offline, unknown */
 

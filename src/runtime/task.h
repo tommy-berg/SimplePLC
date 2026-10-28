@@ -16,6 +16,7 @@
 #include "app/log.h"
 #include "core/pi_mutex.h"
 #include "core/process_image.h"
+#include "vm/transfer.h"
 #include "vm/vm.h"
 
 namespace simpleplc::runtime {
@@ -26,7 +27,7 @@ struct TaskOptions {
     int cycleMs = 10;
     int priority = 0;        ///< 1–99: SCHED_FIFO priority when `realtime`; 0: normal scheduling
     bool realtime = false;
-    std::chrono::milliseconds watchdog{0};  ///< wall-clock limit per cycle; 0: max(100 ms, 10 × cycle)
+    std::chrono::milliseconds watchdog{0};  ///< processor time a cycle may use; 0: max(100 ms, 10 × cycle)
     uint64_t budget = 50'000'000;           ///< instructions per cycle (deterministic watchdog)
     /// Where the PLC's time (TIME(), the timers) is zero: its power-up, moved back by the time retentive
     /// memory kept. The epoch of the steady clock when not set.
@@ -61,7 +62,7 @@ struct TaskStats {
     uint32_t dataBytes = 0, stackBytes = 0, codeInstructions = 0;
     bool realtime = false;      ///< real-time scheduling is in effect
     std::optional<FaultInfo> fault;
-    int watchdogMs = 0;         ///< the wall-clock limit per cycle in effect (the default when none is set)
+    int watchdogMs = 0;         ///< the processor-time limit per cycle in effect (the default when none is set)
 };
 
 /**
@@ -140,6 +141,9 @@ public:
     Snapshot snapshot() const;
     /// Writes bytes into the program's data before the next cycle (monitoring writes).
     std::expected<void, std::string> write(const std::string& path, std::vector<uint8_t> bytes);
+    /// Edits the program's data directly while the task does not run (retentive memory at power-up): `edit` gets
+    /// the program's image and its data block. Refused while it runs.
+    std::expected<void, std::string> editStopped(const std::function<void(const vm::Image&, uint8_t*)>& edit);
 
 private:
     struct BoundTag {
@@ -148,28 +152,11 @@ private:
         TagType tagType = TagType::Bool;
         size_t word = 0;  ///< index of its first word in the exchange buffer
     };
-    struct Transfer {
-        uint32_t from, to, size;
-    };
-    /// An enumeration whose definition changed: its value goes over by name.
-    struct EnumTransfer {
-        uint32_t from, fromSize;
-        bool fromSigned;
-        uint32_t to, toSize;
-        size_t map;  ///< index into Plan::maps
-    };
-    /// What an online change takes over from the program it replaces.
-    struct Plan {
-        std::vector<Transfer> copies;
-        std::vector<EnumTransfer> enums;
-        std::vector<std::vector<std::pair<int64_t, int64_t>>> maps;  ///< old value → new value
-        bool empty() const { return copies.empty() && enums.empty(); }
-    };
     struct Pending {
         std::shared_ptr<const vm::Image> image;
         std::shared_ptr<const vm::Image> base;  // the program `transfers` were computed from
         std::unique_ptr<vm::Machine> machine;
-        Plan transfers;
+        vm::TransferPlan transfers;
         std::string program;
         std::vector<uint8_t> snapshotBuffer;  // allocated by load(), not by the task thread
     };
@@ -182,10 +169,8 @@ private:
     void run();
     bool cycleOnce(int64_t nowNs, std::chrono::steady_clock::time_point deadline);
     void swapPending();      // task thread (or a stopped task's caller), machineMutex_ held
-    static Plan transfers(const vm::Image& from, const vm::Image& to, std::vector<std::string>* reset, size_t* kept = nullptr);
-    static void applyPlan(const Plan& plan, const uint8_t* from, uint8_t* to);
     bool bind();             // resolve bindings against the tag table; false: F_BINDING
-    void copyIn();
+    bool copyIn();  ///< false: binding again failed (F_BINDING recorded)
     void copyOut();
     void recordFault(const vm::RunResult& r);
     void recordLateness(double us);
@@ -214,6 +199,7 @@ private:
     std::unique_ptr<Pending> pending_;
     std::shared_ptr<const vm::Image> current_;  // = program_, readable without machineMutex_
     std::vector<Write> writes_;
+    bool swapping_ = false;  ///< (mutex_) an online change is taking over the values: writes are refused, not queued
     std::vector<Write> writesApplied_;  // freed by the next write(), not on the task thread
     TaskStats stats_;
     std::array<uint64_t, 64> lateHistogram_{};
@@ -238,7 +224,8 @@ private:
     std::thread thread_;
 };
 
-/// Locks all current and future memory of the process (real-time mode); false with the reason.
+/// Locks all current and future memory of the process (real-time mode, Linux; macOS cannot); otherwise what it could
+/// not do and how to allow it (also when only the memory in use now could be locked).
 std::expected<void, std::string> lockMemory();
 
 }  // namespace simpleplc::runtime

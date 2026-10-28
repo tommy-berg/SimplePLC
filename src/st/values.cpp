@@ -1,6 +1,7 @@
 #include "st/values.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -9,6 +10,8 @@
 #include "st/lexer.h"
 #include "st/parser.h"
 #include "st/value.h"
+#include "vm/arith.h"
+#include "vm/transfer.h"
 #include "vm/vm.h"
 
 namespace simpleplc::st {
@@ -74,9 +77,10 @@ bool storeLiteral(const vm::Image& img, const vm::VarEntry& v, const std::string
         error = std::format("'{}' is not a literal", text);
         return false;
     }
-    bool neg = false;
-    if (e->kind == ast::ExprKind::Unary && e->as<ast::Unary>().op == ast::UnaryOp::Neg) {
-        neg = true;
+    bool neg = false, sign = false;  // a sign, as a program may write it on a number or duration: -5, +1.5
+    while (e->kind == ast::ExprKind::Unary && e->as<ast::Unary>().op != ast::UnaryOp::Not) {
+        sign = true;
+        if (e->as<ast::Unary>().op == ast::UnaryOp::Neg) neg = !neg;
         ast::ExprPtr inner = std::move(e->as<ast::Unary>().operand);
         e = std::move(inner);
     }
@@ -95,7 +99,7 @@ bool storeLiteral(const vm::Image& img, const vm::VarEntry& v, const std::string
         }
         std::string names;
         for (const auto& [value, spelled] : en.values) {
-            if (!neg && toUpper(spelled) == name) {
+            if (!sign && toUpper(spelled) == name) {
                 std::memcpy(p, &value, v.size);  // little-endian: the low bytes hold the value
                 return true;
             }
@@ -107,15 +111,22 @@ bool storeLiteral(const vm::Image& img, const vm::VarEntry& v, const std::string
         // INT#5, REAL#1.5, WORD#16#FF, BOOL#TRUE: the form monitoring shows values in. The type must be the variable's
         const auto& t = e->as<ast::TypedLit>();
         if (toUpper(t.prefix) != elementaryName(k)) return fail(std::format("needs a {} value, not {}#", elementaryName(k), t.prefix));
+        if (k == TypeKind::Bool) {
+            // As in a program: BOOL#TRUE, BOOL#FALSE, BOOL#1, BOOL#0
+            std::string b = toUpper(t.body);
+            if (sign || (b != "TRUE" && b != "FALSE" && b != "1" && b != "0")) return fail("BOOL# takes TRUE, FALSE, 0 or 1");
+            p[0] = b == "TRUE" || b == "1" ? 1 : 0;
+            return true;
+        }
         return storeLiteral(img, v, (neg ? "-" : "") + t.body, data, error);
     }
     if (k == TypeKind::Bool) {
-        if (e->kind != ast::ExprKind::BoolLit) return fail("needs TRUE or FALSE");
+        if (sign || e->kind != ast::ExprKind::BoolLit) return fail("needs TRUE or FALSE");
         p[0] = e->as<ast::BoolLit>().value ? 1 : 0;
         return true;
     }
     if (k == TypeKind::String) {
-        if (e->kind != ast::ExprKind::StringLit) return fail("needs a 'string'");
+        if (sign || e->kind != ast::ExprKind::StringLit) return fail("needs a 'string'");
         const std::string& s = e->as<ast::StringLit>().value;
         if (s.size() + 2 > v.size) return fail("string too long");
         uint16_t len = static_cast<uint16_t>(s.size());
@@ -139,14 +150,31 @@ bool storeLiteral(const vm::Image& img, const vm::VarEntry& v, const std::string
         return true;
     }
     if (isReal(k)) {
+        // The rules of a literal in a program: an integer must be exact in the type (16777217 is not a
+        // REAL), a real literal into REAL is rounded once from its digits and refused only when it
+        // rounds to infinity
         double d0 = 0;
-        if (e->kind == ast::ExprKind::RealLit) d0 = e->as<ast::RealLit>().value;
-        else if (e->kind == ast::ExprKind::IntLit) d0 = static_cast<double>(e->as<ast::IntLit>().value);
-        else return fail("needs a number");
-        if (neg) d0 = -d0;
-        if (!std::isfinite(d0) || (k == TypeKind::Real && std::fabs(d0) > 3.4028234663852886e38)) return fail("out of range");
+        if (e->kind == ast::ExprKind::RealLit) {
+            // The digits read as REAL or LREAL by the one reader programs and STRING_TO_REAL use
+            const auto& lit = e->as<ast::RealLit>();
+            if (!vm::realFromText(lit.text, k, d0)) return fail(std::format("outside the range of {}", elementaryName(k)));
+            if (neg) d0 = -d0;
+        } else if (e->kind == ast::ExprKind::IntLit) {
+            // An integer, as in a program: exact in the type, and -0 is 0
+            uint64_t m = e->as<ast::IntLit>().value;
+            uint64_t significant = m == 0 ? 0 : m >> std::countr_zero(m);
+            if (significant >= (uint64_t{1} << (k == TypeKind::Real ? 24 : 53))) {
+                return fail(std::format("{}{} cannot be represented exactly; write it as a real literal, e.g. {}{}.0",
+                                        neg ? "-" : "", m, neg ? "-" : "", m));
+            }
+            d0 = static_cast<double>(m);
+            if (neg && m != 0) d0 = -d0;
+        } else {
+            return fail("needs a number");
+        }
+        if (!std::isfinite(d0)) return fail("out of range");
         if (k == TypeKind::Real) {
-            float f = static_cast<float>(d0);
+            float f = static_cast<float>(d0);  // exact: d0 already holds a REAL value
             std::memcpy(p, &f, 4);
         } else {
             std::memcpy(p, &d0, 8);
@@ -213,6 +241,56 @@ std::expected<std::vector<uint8_t>, std::string> literalBytes(const vm::Image& i
     std::string error;
     if (!storeLiteral(image, at0, text, bytes.data(), error)) return std::unexpected(error);
     return bytes;
+}
+
+std::string variableHex(const vm::VarEntry& v, const uint8_t* data) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(size_t{v.size} * 2);
+    for (uint32_t i = 0; i < v.size; i++) {
+        uint8_t b = data[v.offset + i];
+        out.push_back(kDigits[b >> 4]);
+        out.push_back(kDigits[b & 15]);
+    }
+    return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> hexBytes(const vm::VarEntry& v, std::string_view typeSig, std::string_view hex) {
+    if (typeSig != v.typeSig) return std::unexpected(std::format("{} has another definition now ({})", v.path, v.typeName));
+    if (hex.size() != size_t{v.size} * 2) {
+        return std::unexpected(std::format("{} holds {} bytes, not {}", v.path, v.size, hex.size() / 2));
+    }
+    auto digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<uint8_t> bytes(v.size);
+    for (size_t i = 0; i < bytes.size(); i++) {
+        int hi = digit(hex[2 * i]), lo = digit(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return std::unexpected(std::format("{}: '{}' is not hex", v.path, hex.substr(2 * i, 2)));
+        bytes[i] = static_cast<uint8_t>(hi * 16 + lo);
+    }
+    return bytes;
+}
+
+std::expected<uint64_t, std::string> restoreHex(const vm::Image& image, uint8_t* data, std::string_view path,
+                                                std::string_view typeSig, std::string_view hex) {
+    if (hex.size() % 2) return std::unexpected(std::format("{}: the stored bytes are cut short", path));
+    auto digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<uint8_t> bytes(hex.size() / 2);
+    for (size_t i = 0; i < bytes.size(); i++) {
+        int hi = digit(hex[2 * i]), lo = digit(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return std::unexpected(std::format("{}: '{}' is not hex", path, hex.substr(2 * i, 2)));
+        bytes[i] = static_cast<uint8_t>(hi * 16 + lo);
+    }
+    return vm::restoreBytes(image, data, path, typeSig, bytes);
 }
 
 }  // namespace simpleplc::st

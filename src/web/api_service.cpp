@@ -9,14 +9,23 @@
 #include "app/embedded.h"
 #include "st/compiler.h"
 #include "st/lexer.h"
+#include "st/types.h"
 #include "st/values.h"
 #include "app/examples.h"
 #include "app/log.h"
 #include "app/version.h"
 #include "modbus/pdu.h"
 #include "modbus/tcp_client.h"
+#include "net/socket.h"
 #include "runtime/task.h"
 #include "web/crypto.h"
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#endif
 
 namespace simpleplc::web {
 namespace {
@@ -31,6 +40,18 @@ ApiError invalid(const std::vector<std::string>& problems) {
 }
 
 ApiError notFound(const std::string& message) { return ApiError(404, "not_found", message); }
+
+/// The user a principal's creations belong to: a signed-in user is their own; a token, the user who owns it.
+std::string ownerOf(const Principal& p) { return p.token ? p.owner : p.name; }
+
+/// A tag value as the image keeps it (a float32 rounded, an integer as stored), as JSON text for an event:
+/// what was written, not what was asked for.
+std::string storedValueText(const ProcessImage& image, const std::string& name, double asked) {
+    auto tag = image.findTag(name);
+    uint16_t words[2] = {0, 0};
+    if (!tag || encodeTagValue(tag->type, asked, words)) return dumpJson(json(asked));  // the write refused it: not reached
+    return dumpJson(tagValueJson(tag->type, decodeTagValue(tag->type, words)));
+}
 
 bool nestingWithin(std::string_view text, int maxDepth) {
     int depth = 0;
@@ -238,6 +259,32 @@ log::Author authorOf(const Principal* by) {
 
 std::string sourceHash(std::string_view source) { return crypto::toHex(crypto::sha256(source)); }
 
+ApiError authFailure(const AuthError& error) {
+    switch (error.kind) {
+        case AuthError::NotFound: return ApiError(404, "not_found", error);
+        case AuthError::Exists: return ApiError(409, "conflict", error);
+        case AuthError::Blocked:
+        case AuthError::Busy: {
+            ApiError limited(429, "too_many_attempts", error);
+            limited.retryAfterS = std::max<int64_t>(1, error.retryAfterS);
+            return limited;
+        }
+        default: return invalid(error);
+    }
+}
+
+bool isOwnAddress(std::string_view address) {
+    // The wildcards the web server can listen on; "" and "*" are not addresses to it (it would fail at the next start)
+    if (address == "0.0.0.0" || address == "::" || address == "localhost") return true;
+    std::string text(address);
+    if (text.size() > 2 && text.front() == '[' && text.back() == ']') text = text.substr(1, text.size() - 2);
+    in_addr v4{};
+    in6_addr v6{};
+    if (inet_pton(AF_INET, text.c_str(), &v4) != 1 && inet_pton(AF_INET6, text.c_str(), &v6) != 1) return false;  // never resolved
+    // An address is this device's when a socket can be bound to it (port 0: any free one); another host's cannot
+    return net::portAvailable(text, 0);
+}
+
 double jsonToValue(const json& value, const std::string& what) {
     if (value.is_boolean()) return value.get<bool>() ? 1.0 : 0.0;
     if (value.is_number()) return value.get<double>();
@@ -329,6 +376,18 @@ json ApiService::updateSettings(const json& body, const Principal* by) {
         if (w.contains("listen")) {
             if (!w["listen"].is_string()) throw invalid("web.listen must be a string");
             web.listen = w["listen"].get<std::string>();
+            // Checked now: after the next start the panel would listen nowhere, and only the console would say why
+            if (web.listen != config.web.listen && !isOwnAddress(web.listen)) {
+                std::vector<std::string> mine = deviceAddresses();
+                std::string list;
+                for (const std::string& a : mine) list += (list.empty() ? "" : ", ") + a;
+                in_addr v4{};
+                in6_addr v6{};
+                bool literal = inet_pton(AF_INET, web.listen.c_str(), &v4) == 1 || inet_pton(AF_INET6, web.listen.c_str(), &v6) == 1;
+                throw invalid(std::format("web.listen '{}' is not {} of this device: use 0.0.0.0 for every interface, 127.0.0.1 for this "
+                                          "device only{}", web.listen, literal ? "an address" : "an IP address",
+                                          list.empty() ? std::string(", or one of its addresses") : std::format(", or one of its addresses ({})", list)));
+            }
         }
         if (w.contains("port")) {
             if (!w["port"].is_number_integer() || w["port"].get<int64_t>() < 1 || w["port"].get<int64_t>() > 65535) {
@@ -732,9 +791,10 @@ json ApiService::restartPlc(const std::string& id, const Principal* by) {
     auto instance = plc(id);
     log::event(log::Level::Info, "plc", id, "mode", authorOf(by),
                "cold restart: tags start from 0, every variable from its initial value, retentive memory cleared");
-    instance->close();
-    instance->clearRetained();
-    instance->open(true, authorOf(by));  // a restart someone asked for ends in RUN, also after the next power-up
+    if (!requireEngine().coldRestart(instance, authorOf(by))) {
+        throw ApiError(409, "conflict", std::format("PLC '{}' was set up again while the restart was asked for; "
+                                                    "look at it and restart it again if it still needs one", id));
+    }
     return getPlc(id);
 }
 
@@ -901,7 +961,7 @@ json ApiService::writeValues(const std::string& id, const json& body, const Prin
         throw invalid(ok.error());
     }
     std::vector<std::string> written;
-    for (const auto& [name, value] : body.items()) written.push_back(std::format("{} = {}", name, dumpJson(value)));
+    for (const auto& [name, value] : writes) written.push_back(std::format("{} = {}", name, storedValueText(*image, name, value)));
     log::event(log::Level::Info, "plc", id, "write", authorOf(by), "wrote " + listForEvent(written));
     return values(id, names);
 }
@@ -996,10 +1056,15 @@ json ApiService::force(const std::string& id, const json& body, const Principal*
             throw invalid(std::format("tag '{}': {}", name, *error));
         }
         forced.push_back(f);
-        summary += std::format("{}{} = {}", summary.empty() ? "" : ", ", name, dumpJson(value));
+        // The value it is forced to, as stored (a float32 rounded), not as asked for
+        summary += std::format("{}{} = {}", summary.empty() ? "" : ", ", name,
+                               dumpJson(tagValueJson(tag->type, decodeTagValue(tag->type, f.words))));
     }
-    for (const Forced& f : forced) {
-        for (uint32_t i = 0; i < tagWidth(f.tag.type); i++) image->force(f.tag.area, f.tag.address + i, f.words[i]);
+    // All or none, under one lock, and only where the tags are now: moved meanwhile, they are not forced at all
+    std::vector<std::pair<TagDef, std::array<uint16_t, 2>>> words;
+    for (const Forced& f : forced) words.push_back({f.tag, {f.words[0], f.words[1]}});
+    if (!image->forceTags(words)) {
+        throw ApiError(409, "conflict", "the tag table changed while forcing; nothing was forced, try again");
     }
     // Forcing overrides the program and every client: always worth a line in the log
     if (!forced.empty()) log::event(log::Level::Info, "plc", id, "force", authorOf(by), "forced " + summary);
@@ -1062,7 +1127,11 @@ std::optional<json> ApiService::liveValues(const std::string& id, LiveState& sta
         state.forced.assign(state.tags.size(), 0);
         state.nextForced.assign(state.tags.size(), 0);
     }
-    image->readSlots(state.slots, state.nextWords.data(), state.nextOrigins.data());
+    // Checked against the table the slots were made for: changed meanwhile, the next poll makes them again
+    if (!image->readSlots(state.slots, state.nextWords.data(), state.nextOrigins.data(), tagsVersion)) {
+        state.first = true;
+        return std::nullopt;
+    }
     if (full || forcesVersion != state.forcesVersion) {
         // A tag is forced when any of its entries is (the API forces all of them; a raw force may cover one)
         std::fill(state.nextForced.begin(), state.nextForced.end(), uint8_t{0});
@@ -1161,6 +1230,11 @@ json ApiService::variables(const std::string& id, const std::string& task, const
         if (!want.empty() && !v.path.starts_with(want)) continue;
         if (v.path.find("__") != std::string::npos) continue;  // standard library internals
         json j = {{"path", v.path}, {"type", v.typeName}};
+        // An alias of an elementary type (TYPE Flag : BOOL) is shown by its name; `base` says what it is to edit it
+        auto kind = static_cast<st::TypeKind>(v.kind);
+        if (st::isElementary(kind) && st::toUpper(v.typeName) != std::string(st::elementaryName(kind))) {
+            j["base"] = std::string(st::elementaryName(kind));
+        }
         if (data && data->size() >= v.offset + v.size) {
             j["value"] = st::variableJson(*image, v, data->data());
             j["text"] = st::variableText(*image, v, data->data());
@@ -1447,7 +1521,7 @@ json ApiService::addUser(const json& body, const Principal* by) {
         throw invalid("give a name and a password");
     }
     if (auto ok = auth_.addUser(body["name"].get<std::string>(), body["password"].get<std::string>(), *role); !ok) {
-        throw invalid(ok.error());
+        throw authFailure(ok.error());
     }
     accessEvent(by, std::format("user '{}' added ({})", body["name"].get<std::string>(), roleName(*role)));
     return users();
@@ -1456,7 +1530,7 @@ json ApiService::addUser(const json& body, const Principal* by) {
 json ApiService::removeUser(const std::string& name, const Principal& by) {
     if (!by.token && by.name == name) throw invalid("you cannot remove your own account");
     auto removed = auth_.removeUser(name);
-    if (!removed) throw invalid(removed.error());
+    if (!removed) throw authFailure(removed.error());
     json revoked = json::array();
     for (const TokenInfo& t : *removed) revoked.push_back({{"id", t.id}, {"name", t.name}});
     accessEvent(&by, removed->empty() ? std::format("user '{}' removed", name)
@@ -1481,8 +1555,7 @@ json ApiService::setPassword(const std::string& name, const json& body, const Pr
         current = body["current_password"].get<std::string>();
     }
     if (auto ok = auth_.setPassword(name, body["password"].get<std::string>(), by.session, current); !ok) {
-        if (ok.error().starts_with("too many")) throw ApiError(429, "too_many_attempts", ok.error());
-        throw invalid(ok.error());
+        throw authFailure(ok.error());
     }
     accessEvent(&by, own ? std::format("user '{}' changed their password", name) : std::format("password of user '{}' reset", name));
     return {{"ok", true}};
@@ -1502,7 +1575,8 @@ json ApiService::createToken(const json& body, const Principal& by) {
     auto role = parseRole(body.contains("role") && body["role"].is_string() ? body["role"].get<std::string>() : body.contains("role") ? "" : "admin");
     if (!role) throw invalid("role must be admin or viewer");
     if (body.contains("name") && !body["name"].is_string()) throw invalid("name must be text");
-    auto created = auth_.createToken(body.value("name", std::string()), *role, by.name, by.token ? std::string() : by.name);
+    // A token made by a token belongs to the same user, so removing that user ends both
+    auto created = auth_.createToken(body.value("name", std::string()), *role, by.name, ownerOf(by));
     if (!created) throw invalid(created.error());
     const auto& [info, secret] = *created;
     accessEvent(&by, std::format("token '{}' created ({})", info.name, roleName(info.role)));
@@ -1607,10 +1681,13 @@ json ApiService::modbusRead(const json& body) const {
     return {{"area", areaName(area)}, {"address", address}, {"values", out}};
 }
 
-json ApiService::modbusWrite(const json& body) const {
+json ApiService::modbusWrite(const json& body, const Principal* by) const {
     Area area;
     uint16_t address;
     modbus::TcpClient client = clientFor(body, area, address);
+    std::string host = body.value("host", "127.0.0.1");
+    std::string target = std::format("{}:{} unit {}", host.find(':') != std::string::npos ? "[" + host + "]" : host,
+                                     intField(body, "port", 502, 1, 65535), intField(body, "unit", 1, 0, 255));
     json valuesJson = body.contains("values") ? body["values"] : json::array({body.value("value", json())});
     if (!valuesJson.is_array() || valuesJson.empty() || valuesJson[0].is_null()) {
         throw invalid("give \"values\": [...] or \"value\"");
@@ -1634,6 +1711,13 @@ json ApiService::modbusWrite(const json& body) const {
         throw invalid(std::format("addresses {}-{} do not fit (0-65535)", address, static_cast<size_t>(address) + raw.size() - 1));
     }
     if (auto ok = client.write(area, address, raw); !ok) throw ApiError(502, "device_error", ok.error());
+    // Who wrote what to which device: the other device's outputs may drive equipment
+    std::vector<std::string> written;
+    for (uint16_t v : raw) written.push_back(isBitArea(area) ? std::string(v ? "true" : "false") : std::to_string(v));
+    std::string where = raw.size() == 1 ? std::format("{} {}", areaName(area), address)
+                                        : std::format("{} {}-{}", areaName(area), address, static_cast<size_t>(address) + raw.size() - 1);
+    log::event(log::Level::Info, "modbus", engine_ ? engine_->config().plc.id : std::string(), "write", authorOf(by),
+               std::format("Modbus write to {}: {} = {}", target, where, listForEvent(written, 8)));
     return {{"ok", true}, {"area", areaName(area)}, {"address", address}, {"count", raw.size()}};
 }
 
@@ -1747,7 +1831,7 @@ json ApiService::hello() const {
 
 json ApiService::pairingCode(const Principal* by) {
     requireEngine();  // a fleet is not adopted by another fleet
-    Auth::PairingCode code = auth_.newPairingCode();
+    Auth::PairingCode code = auth_.newPairingCode(by ? by->name : std::string(), by ? ownerOf(*by) : std::string());
     accessEvent(by, "pairing code created: a fleet can adopt this device with it for 10 minutes");
     return {{"code", code.code}, {"expires_ms", code.expiresMs}};
 }

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -89,7 +90,7 @@ private:
                                                        const std::string& content);
 
     std::filesystem::path dir_;
-    mutable std::mutex mutex_;
+    std::shared_ptr<std::mutex> mutex_;  ///< shared by every store on this directory
 };
 
 /// Writes a file atomically (temporary file + rename).

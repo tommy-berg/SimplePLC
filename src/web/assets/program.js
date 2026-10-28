@@ -112,6 +112,7 @@ async function tabProgram(ctx) {
     let theirs = null;        // { text, etag } saved by someone else while this page has edits
     let loadedAt = null;      // the task's loaded_at: it changes when a version is loaded
     let lastMessage = null;   // the result of the last action: it stays until an edit
+    let savedNotRun = false;  // the saved file is not the version the tasks run (saved only, or refused)
     let shownFault = null;    // the fault (by time) whose line is marked
     let exampleTags = null;   // the tags of the example opened in the editor: offered after Check
     let discarded = false;    // the person left without saving: no draft is kept
@@ -411,6 +412,10 @@ async function tabProgram(ctx) {
     async function refreshDiagnostics() {
         if (isDirty()) return check(false);
         try {
+            // /compiled is the version the tasks run: for a saved file that does not run, compile the file itself
+            const deployed = taskOf(current) ? await api('GET', `/plcs/${enc(id)}/programs/${enc(current)}/deployed`).catch(() => null) : null;
+            savedNotRun = !!(deployed && deployed.draft);
+            if (savedNotRun) return check(false);
             const compiled = await api('GET', `/plcs/${enc(id)}/programs/${enc(current)}/compiled`);
             showDiagnostics(compiled.diagnostics || []);
         } catch {}
@@ -521,9 +526,11 @@ async function tabProgram(ctx) {
             stamp = await fetchStamp();
             drafts.clear(id, current);
             updateDirty();
-            showDiagnostics(result.diagnostics || []);
             const results = result.results || [];
             const failed = results.find(x => !x.ok);
+            savedNotRun = !!taskOf(current) && (!deploy || !!failed);
+            if (deploy) showDiagnostics(result.diagnostics || []);
+            else await check(false);  // a save without download compiles nothing: the marks come from a check
             if (!deploy) {
                 setMessage('', [`Saved at ${formatTime(Date.now())}, not downloaded. The downloaded version keeps running.`]);
             } else if (failed) {
@@ -531,7 +538,7 @@ async function tabProgram(ctx) {
             } else if (results.length === 0) {
                 setMessage('', [result.loaded === false ? 'Saved; it does not compile yet.' : `Saved at ${formatTime(Date.now())}. No task runs ${file()}: the programs that use it load it.`]);
             } else {
-                const reset = result.reset || [];
+                const reset = (result.reset || []).map(v => sourceSpelling(v, taskOf(current) ? taskOf(current).program : current, text));
                 setMessage('ok', [`Downloaded at ${formatTime(Date.now())}.`,
                     reset.length ? h('span', { title: reset.join('\n') }, ` ${plural(reset.length, 'variable')} started from ${reset.length === 1 ? 'its' : 'their'} initial value: ${reset.slice(0, 4).join(', ')}${reset.length > 4 ? ', …' : ''}.`)
                         : ' Every variable kept its value.']);
@@ -575,7 +582,8 @@ async function tabProgram(ctx) {
         const range = changedRange(savedText, text);
         const errors = (result.diagnostics || []).filter(d => d.severity === 'error');
         const oc = result.online_change || null;
-        const list = v => (Array.isArray(v) ? (v.length ? v.join(', ') : h('span', { class: 'muted' }, 'Nothing')) : v === undefined || v === null ? null : String(v));
+        const spelled = v => sourceSpelling(v, task ? task.program : current, text);
+        const list = v => (Array.isArray(v) ? (v.length ? v.map(spelled).join(', ') : h('span', { class: 'muted' }, 'Nothing')) : v === undefined || v === null ? null : String(v));
         let cold = false;
         const coldBox = task && result.ok ? h('label', { class: 'choice' },
             h('input', { type: 'checkbox', id: 'dl-cold', onchange: e => { cold = e.target.checked; } }),
@@ -844,7 +852,11 @@ async function tabProgram(ctx) {
         const t = taskOf(current);
         if (t) {
             const live = (p.tasks || []).find(x => x.name === t.name) || t;
-            if (loadedAt !== null && live.loaded_at !== loadedAt) checkForOtherSaves();  // a version was loaded: whose?
+            if (loadedAt !== null && live.loaded_at !== loadedAt) {
+                checkForOtherSaves();  // a version was loaded: whose?
+                // and is the saved file now what runs (downloaded elsewhere)? The status line says it
+                if (savedNotRun && !isDirty()) refreshDiagnostics().then(() => updateStatus(ctx.plc));
+            }
             loadedAt = live.loaded_at ?? null;
             setText(taskInfo, `Task ${live.name}, every ${live.cycle_ms}${NBSP}ms${live.loaded_at ? `, loaded ${formatWhen(live.loaded_at)}` : ''}`);
         } else {
@@ -861,6 +873,7 @@ async function tabProgram(ctx) {
         }
         if (lastMessage) return showMessage(lastMessage.kind, lastMessage.parts);
         if (!t) return showMessage('', ['Download saves it; the programs that use it load it again.']);
+        if (savedNotRun && !isDirty()) return showMessage('', ['Saved, not downloaded: the PLC runs the version downloaded before. Download runs this one.']);
         const live = (p.tasks || []).find(x => x.name === t.name) || t;
         if (!p.running) showMessage('', ['The PLC is stopped. Run… starts the program.']);
         else if (live.enabled === false) showMessage('', ['This task is disabled.']);
@@ -924,6 +937,21 @@ function plainText(v) {
 
 /// The Watch pane: the program's variables, then the tags it uses, live with their types. A value
 /// opens Modify; arrays and constants are not writable.
+/// A variable path as the API gives it (MAIN.DIVISOR, upper case) as the source writes it (Divisor), without
+/// the program's name.
+let spellingSource = null;
+let spellingMap = new Map();
+function sourceSpelling(path, program, source) {
+    if (source !== spellingSource) {
+        spellingSource = source;
+        spellingMap = new Map();
+        for (const m of source.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) if (!spellingMap.has(m[0].toUpperCase())) spellingMap.set(m[0].toUpperCase(), m[0]);
+    }
+    const parts = path.split('.');
+    if (parts[0] === program.toUpperCase()) parts.shift();
+    return parts.map(p => spellingMap.get(p.replace(/\[.*$/, '')) ? p.replace(/^[A-Z0-9_]+/, spellingMap.get(p.replace(/\[.*$/, ''))) : p).join('.');
+}
+
 function watchPane(ctx, taskNow, sourceNow) {
     const body = h('tbody');
     const note = h('span', { class: 'secondary' });
@@ -938,8 +966,6 @@ function watchPane(ctx, taskNow, sourceNow) {
     let paused = false;
     let timer = null;
     let shownTask = null;
-    let caseMap = new Map();
-    let caseSource = null;
     const groupRow = h('tr', { class: 'group' }, h('td', { colspan: 3 }, 'Tags'));
     pause.addEventListener('click', () => {
         paused = !paused;
@@ -948,18 +974,7 @@ function watchPane(ctx, taskNow, sourceNow) {
         if (!paused) refresh();
     });
 
-    /// Names as the source writes them: the API answers in upper case.
-    function displayName(path, program) {
-        const source = sourceNow();
-        if (source !== caseSource) {
-            caseSource = source;
-            caseMap = new Map();
-            for (const m of source.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) if (!caseMap.has(m[0].toUpperCase())) caseMap.set(m[0].toUpperCase(), m[0]);
-        }
-        const parts = path.split('.');
-        if (parts[0] === program.toUpperCase()) parts.shift();
-        return parts.map(p => caseMap.get(p.replace(/\[.*$/, '')) ? p.replace(/^[A-Z0-9_]+/, caseMap.get(p.replace(/\[.*$/, ''))) : p).join('.');
-    }
+    const displayName = (path, program) => sourceSpelling(path, program, sourceNow());
 
     async function refresh(explicit = false) {
         clearTimeout(timer);
@@ -988,6 +1003,8 @@ function watchPane(ctx, taskNow, sourceNow) {
             for (const v of order) {
                 if (v === null) {
                     groupRow.hidden = tags.length === 0;
+                    // Not running: the program's copy is what it read last, not what the tags hold now (substitute values)
+                    setText(groupRow.firstChild, ctx.plc.running ? 'Tags' : 'Tags, as the program last read them (I/O shows their values now)');
                     if (body.children[at] !== groupRow) body.insertBefore(groupRow, body.children[at] || null);
                     at++;
                     continue;
@@ -1061,7 +1078,8 @@ function watchPane(ctx, taskNow, sourceNow) {
 /// Modify a program variable: a Structured Text literal (or TRUE/FALSE), checked by the PLC like an
 /// assignment. The program sees it at its next cycle and may change it again.
 async function modifyVariable(ctx, task, v, name) {
-    const bool = /^BOOL$/i.test(v.type);
+    const type = v.base || v.type;  // an alias of an elementary type: edited as that type
+    const bool = /^BOOL$/i.test(type);
     let next = bool ? (v.text === 'TRUE' ? 'FALSE' : 'TRUE') : null;
     const problems = h('div', { class: 'problems', role: 'alert' });
     const toText = h('span', { class: 'to' }, bool ? next : plainText(v));
@@ -1076,7 +1094,7 @@ async function modifyVariable(ctx, task, v, name) {
         input.addEventListener('input', () => setText(toText, input.value.trim() || '–'));
         valueField = h('div', { class: 'field' }, h('label', { for: 'mv-v' }, 'New value'), input,
             h('p', { class: 'hint' }, 'A Structured Text literal: 42, -1.5, TRUE, T#2s, \'text\' or an enumeration value.'),
-            /INT|REAL|WORD|BYTE/i.test(v.type) ? keypad(input) : null);
+            /INT|REAL|WORD|BYTE/i.test(type) ? keypad(input) : null);
     }
     return dialog(`Modify ${name}`, close => {
         const form = dialogForm({

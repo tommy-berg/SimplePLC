@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <string_view>
+#include <time.h>
 
 #include "vm/duration.h"
 #include "vm/fmath.h"
@@ -18,6 +19,15 @@
 namespace simpleplc::vm {
 
 namespace {
+
+/// CPU time the calling thread has used, in nanoseconds; -1 where there is no per-thread CPU clock.
+int64_t threadCpuNs() {
+#if defined(__linux__) || defined(__APPLE__)
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+#endif
+    return -1;
+}
 
 using st::isBitString;
 using st::isDuration;
@@ -172,7 +182,6 @@ bool equalsNoCase(const char* s, size_t n, const char* word) {
 }
 
 bool parseScalar(TypeKind k, const char* s, size_t n, uint8_t* dst) {
-    const char* end = s + n;
     if (n == 0) return false;
     if (k == TypeKind::Bool) {
         if (equalsNoCase(s, n, "TRUE") || (n == 1 && s[0] == '1')) { dst[0] = 1; return true; }
@@ -180,16 +189,11 @@ bool parseScalar(TypeKind k, const char* s, size_t n, uint8_t* dst) {
         return false;
     }
     if (isReal(k)) {
+        // One reader of a real number's text for literals, monitoring and STRING_TO_REAL (vm/arith.h)
         double d = 0;
-        auto r = std::from_chars(s, end, d);
-        if (r.ec != std::errc() || r.ptr != end || !std::isfinite(d)) return false;
-        if (k == TypeKind::Real) {
-            float f = static_cast<float>(d);
-            if (!std::isfinite(f)) return false;
-            putF(dst, f);
-        } else {
-            putD(dst, d);
-        }
+        if (!realFromText(std::string_view(s, n), k, d)) return false;
+        if (k == TypeKind::Real) putF(dst, static_cast<float>(d));
+        else putD(dst, d);
         return true;
     }
     if (isDuration(k)) {
@@ -200,19 +204,19 @@ bool parseScalar(TypeKind k, const char* s, size_t n, uint8_t* dst) {
         putI64(dst, ns);
         return true;
     }
+    // Integers: an optional sign and decimal digits, '_' between digits, as in literals
+    bool negative = false;
+    uint64_t magnitude = 0;
+    if (!integerFromText(std::string_view(s, n), negative, magnitude)) return false;
     if (signedLike(k)) {
-        if (s[0] == '+') { s++; if (s == end) return false; }
-        int64_t v = 0;
-        auto r = std::from_chars(s, end, v);
-        if (r.ec != std::errc() || r.ptr != end || !fitsSigned(k, v)) return false;
+        if (magnitude > (negative ? uint64_t{1} << 63 : static_cast<uint64_t>(INT64_MAX))) return false;
+        int64_t v = negative ? static_cast<int64_t>(0 - magnitude) : static_cast<int64_t>(magnitude);
+        if (!fitsSigned(k, v)) return false;
         put(k, dst, static_cast<uint64_t>(v));
         return true;
     }
-    if (s[0] == '+') { s++; if (s == end) return false; }
-    uint64_t v = 0;
-    auto r = std::from_chars(s, end, v);
-    if (r.ec != std::errc() || r.ptr != end || v > st::maxValue(k)) return false;
-    put(k, dst, v);
+    if (negative || magnitude > st::maxValue(k)) return false;
+    put(k, dst, magnitude);
     return true;
 }
 
@@ -267,6 +271,10 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
     uint64_t nextClockCheck = 4096;
     uint32_t faultPc = 0;
     Fault fault = Fault::None;
+    // The wall-clock deadline, moved on while the thread has used less CPU time than cpuLimit
+    std::chrono::steady_clock::time_point deadline = limits.deadline;
+    const bool timed = deadline != std::chrono::steady_clock::time_point::max();
+    const int64_t cpuStart = timed && limits.cpuLimit.count() > 0 ? threadCpuNs() : -1;
 
     auto A = [&](uint32_t op) -> uint8_t* {
         uint32_t off = offsetOf(op);
@@ -293,11 +301,19 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                 faultPc = here;
                 goto handleFault;
             }
-            if (limits.deadline != std::chrono::steady_clock::time_point::max() &&
-                std::chrono::steady_clock::now() > limits.deadline) {
-                fault = Fault::Watchdog;
-                faultPc = here;
-                goto handleFault;
+            if (timed) {
+                std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+                if (now > deadline) {
+                    // Time the thread did not run (a frozen or preempted process) does not count
+                    int64_t used = cpuStart >= 0 ? threadCpuNs() - cpuStart : -1;
+                    if (cpuStart >= 0 && used >= 0 && used < limits.cpuLimit.count()) {
+                        deadline = now + std::chrono::nanoseconds(limits.cpuLimit.count() - used);
+                    } else {
+                        fault = Fault::Watchdog;
+                        faultPc = here;
+                        goto handleFault;
+                    }
+                }
             }
         }
         {
@@ -422,7 +438,12 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                 case Op::Conv: {
                     TypeKind to = static_cast<TypeKind>(in.d);
                     Scalar out;
-                    Fault f = convertScalar(k, getScalar(k, A(in.b)), to, (in.flags & kConvTruncate) != 0, out);
+                    Scalar v = getScalar(k, A(in.b));
+                    // A ULINT position, index or selector of 2^63 or more is out of range anyway: it becomes
+                    // the largest LINT, so the check that follows gives its own fault, not F_CONVERSION
+                    if ((in.flags & kConvSaturate) && k == TypeKind::ULInt && v.bits > static_cast<uint64_t>(INT64_MAX))
+                        v.bits = static_cast<uint64_t>(INT64_MAX);
+                    Fault f = convertScalar(k, v, to, (in.flags & kConvTruncate) != 0, out);
                     if (f != Fault::None) { fault = f; faultPc = here; goto handleFault; }
                     putScalar(to, A(in.a), out);
                     break;
@@ -527,6 +548,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                     std::memcpy(&s, constants + in.d, sizeof s);
                     Fault f = Fault::None;
                     uint32_t lb = 0, lc = 0;
+                    uint64_t bytes = 0;  // copied or compared: the cost of string functions
                     uint8_t* a = A(in.a);
                     uint8_t* b = A(in.b);
                     if (in.op != Op::StrFromValue && !strLen(b, s.capB, lb)) f = Fault::Reference;
@@ -536,6 +558,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (lb > s.capA) { f = Fault::StringLength; break; }
                             std::memmove(a + 2, b + 2, lb);
                             setLen(a, lb);
+                            bytes = lb >> 3;  // a copy, as other copies
                             break;
                         case Op::StrConcat: {
                             uint8_t* c = A(in.c);
@@ -544,6 +567,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (a != b) std::memmove(a + 2, b + 2, lb);
                             std::memmove(a + 2 + lb, c + 2, lc);
                             setLen(a, lb + lc);
+                            bytes = (a != b ? lb : 0) + uint64_t{lc};
                             break;
                         }
                         case Op::StrLeft: case Op::StrRight: {
@@ -554,6 +578,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (n > s.capA) { f = Fault::StringLength; break; }
                             std::memmove(a + 2, b + 2 + (in.op == Op::StrLeft ? 0 : lb - n), n);
                             setLen(a, n);
+                            bytes = n;
                             break;
                         }
                         case Op::StrMid: {
@@ -566,6 +591,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (n > s.capA) { f = Fault::StringLength; break; }
                             std::memmove(a + 2, b + 2 + start, n);
                             setLen(a, n);
+                            bytes = n;
                             break;
                         }
                         case Op::StrInsert: {
@@ -581,6 +607,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (a != b) std::memmove(a + 2, b + 2, at);
                             std::memmove(a + 2 + at, c + 2, lc);
                             setLen(a, lb + lc);
+                            bytes = uint64_t{lb - at} + (a != b ? at : 0) + lc;
                             break;
                         }
                         case Op::StrDelete: {
@@ -593,6 +620,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (a != b) std::memmove(a + 2, b + 2, at);
                             std::memmove(a + 2 + at, b + 2 + at + n, lb - at - n);
                             setLen(a, lb - n);
+                            bytes = uint64_t{lb - at - n} + (a != b ? at : 0);
                             break;
                         }
                         case Op::StrReplace: {
@@ -609,6 +637,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (a != b) std::memmove(a + 2, b + 2, at);
                             std::memmove(a + 2 + at, c + 2, lc);
                             setLen(a, static_cast<uint32_t>(total));
+                            bytes = uint64_t{lb - at - n} + (a != b ? at : 0) + lc;
                             break;
                         }
                         case Op::StrFind: {
@@ -616,12 +645,15 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (f != Fault::None || !strLen(c, s.capC, lc)) { f = Fault::Reference; break; }
                             int64_t pos = 0;
                             if (lc > 0 && lc <= lb) {
-                                for (uint32_t i = 0; i + lc <= lb; i++) {
+                                uint32_t i = 0;
+                                for (; i + lc <= lb; i++) {
                                     if (std::memcmp(b + 2 + i, c + 2, lc) == 0) {
                                         pos = i + 1;
                                         break;
                                     }
                                 }
+                                // Every place tried compares up to lc bytes
+                                bytes = uint64_t{std::min(i + 1, lb - lc + 1)} * lc;
                             }
                             putI64(a, pos);
                             break;
@@ -634,6 +666,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             uint8_t* c = A(in.c);
                             if (f != Fault::None || !strLen(c, s.capC, lc)) { f = Fault::Reference; break; }
                             int r = std::memcmp(b + 2, c + 2, std::min(lb, lc));
+                            bytes = std::min(lb, lc);
                             int cmp = r < 0 ? -1 : r > 0 ? 1 : lb < lc ? -1 : lb > lc ? 1 : 0;
                             *a = cmpResult(cmp, in.flags) ? 1 : 0;
                             break;
@@ -644,18 +677,21 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                             if (n > s.capA) { f = Fault::StringLength; break; }
                             std::memcpy(a + 2, buf, n);
                             setLen(a, static_cast<uint32_t>(n));
+                            bytes = n;
                             break;
                         }
                         case Op::StrToValue:
                             if (f != Fault::None) break;
                             if (!parseScalar(k, reinterpret_cast<const char*>(b + 2), lb, a)) f = Fault::Conversion;
+                            bytes = lb;
                             break;
                         default:
                             break;
                     }
                     if (f != Fault::None) { fault = f; faultPc = here; goto handleFault; }
-                    // Cost in proportion to the bytes handled, so the budget also bounds long string work
-                    executed += (uint64_t{lb} + lc) / 32 + (in.op == Op::StrFind ? uint64_t{lb} * lc / 64 : 0);
+                    // String functions cost one more unit per byte they copy or compare, so the budget also
+                    // bounds long string work (LEN reads only the length)
+                    executed += bytes;
                     break;
                 }
                 case Op::CheckRange: {
@@ -716,6 +752,8 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
                     }
                     Frame f = frames_.back();
                     frames_.pop_back();
+                    // Catches the returning POU left open (the verifier refuses such code) die with its frame
+                    while (!catches_.empty() && catches_.back().depth > frames_.size()) catches_.pop_back();
                     pou = f.pou;
                     pc = f.returnPc;
                     selfBase = f.selfBase;
@@ -778,6 +816,7 @@ RunResult Machine::cycle(int64_t nowNs, const RunLimits& limits) {
 
     handleFault:
         // A call with ENO connected catches the fault: unwind to it and continue
+        while (!catches_.empty() && catches_.back().depth > frames_.size()) catches_.pop_back();
         if (!catches_.empty() && fault != Fault::Watchdog && fault != Fault::Budget && fault != Fault::Reference &&
             fault != Fault::Binding) {
             Catch c = catches_.back();

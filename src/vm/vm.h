@@ -14,6 +14,13 @@ struct RunLimits {
     uint64_t budget = 50'000'000;
     /// Wall-clock limit; checked every few thousand instructions. max() disables it.
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    /// When > 0 (and a deadline is set): the deadline counts only once the calling thread has also used
+    /// this much CPU time since cycle() started, so a thread that was not running (its process frozen,
+    /// suspended or preempted) does not trip it. Past the deadline with less CPU used, the deadline moves to
+    /// now + (cpuLimit - used) and the cycle goes on. Costs one read of the thread's CPU clock per cycle,
+    /// and one more each time the deadline passes. Where the platform has no per-thread CPU clock (only
+    /// Linux and macOS have one here), the deadline alone decides.
+    std::chrono::nanoseconds cpuLimit{0};
 };
 
 struct RunResult {

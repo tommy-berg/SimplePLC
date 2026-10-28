@@ -20,7 +20,10 @@ namespace simpleplc::modbus {
  * the timeout, a broken frame) is tried again at the next call: one late answer
  * costs one call, not a second. Only after kFailuresBeforeBackoff failures in a row
  * does the client wait a second between attempts, so a missing or hung device costs
- * one timeout per second instead of one per call.
+ * one timeout per second instead of one per call. A host name is looked up once and kept until a
+ * connection fails; a lookup that takes longer than the timeout ends the call, never the lookup.
+ * Only the answer to the request counts: one with another transaction id, protocol id or unit id
+ * (a late answer, or one for another unit behind a gateway) is skipped.
  *
  * Not thread-safe; use one client per thread.
  */
@@ -80,6 +83,8 @@ public:
     const Stats& stats() const { return stats_; }
     const Options& options() const { return options_; }
     Failure lastFailure() const { return lastFailure_; }
+    /// The exception code of the last call's answer (Modbus Application Protocol 1.1b3, 7), 0 when it was none.
+    uint8_t lastException() const { return lastException_; }
     /// Connections made so far: a new one may be to a device that restarted.
     uint64_t connects() const { return connects_; }
 
@@ -97,12 +102,15 @@ private:
     int waitFor(short events, std::chrono::steady_clock::time_point deadline);
 
     Options options_;
+    net::Resolver resolver_;
+    std::vector<net::Endpoint> endpoints_;  ///< the host's addresses, kept until a connection to them fails
     net::Socket socket_;
     uint16_t transaction_ = 0;
     std::chrono::steady_clock::time_point retryAfter_{};
     int failuresInRow_ = 0;
     uint64_t connects_ = 0;
     Failure lastFailure_ = Failure::None;
+    uint8_t lastException_ = 0;
     std::function<bool()> keepWaiting_;
     Stats stats_;
 };

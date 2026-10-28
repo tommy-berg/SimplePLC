@@ -60,7 +60,8 @@ struct DeviceIdentity {
 
 std::string exceptionText(uint8_t code);
 
-/// Handles one request PDU (function code and data) and returns the response PDU.
+/// Handles one request PDU (function code and data) and returns the response PDU; empty for a
+/// function code of 128-255 (reserved for exception responses), which is not answered.
 /// Writes go to the image with Origin::Modbus.
 std::vector<uint8_t> handleRequest(std::span<const uint8_t> pdu, ProcessImage& image,
                                    const DeviceIdentity& identity);

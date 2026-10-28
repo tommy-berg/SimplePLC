@@ -56,7 +56,7 @@ chmod +x simpleplc-linux-arm64 && mv simpleplc-linux-arm64 simpleplc
 ```
 
 ```
-SimplePLC 2.0.0
+SimplePLC 2.1.0
   Data       /home/pi/simpleplc-data
   Web panel  http://192.168.1.20:8080   (on this computer: http://localhost:8080)
   Setup code 3f1c9a2e-77b04d10   (enter it in the web panel to create your account)
@@ -80,8 +80,8 @@ registers, high word first. Outputs can have a **substitute value**, which is wr
 
 | Client | How |
 |--------|-----|
-| **Modbus TCP** (HMIs, Factory I/O, pymodbus, QModMaster) | port 502, any unit id, addresses from 0; functions 1–6, 15, 16, 17, 22, 23 and 43/14 |
-| **OPC UA** (UaExpert, Ignition, Node-RED) | `opc.tcp://<host>:4840`, security policy None; each tag is the variable `ns=1;s=<tag name>`; at most 100 sessions, each ending at the latest a minute after its last request |
+| **Modbus TCP** (HMIs, Factory I/O, pymodbus, QModMaster) | port 502, any unit id, addresses from 0; functions 1–6, 15, 16, 17, 22, 23 and 43/14 (other codes: exception 1; 128–255, reserved for exceptions, are not answered) |
+| **OPC UA** (UaExpert, Ignition, Node-RED) | `opc.tcp://<host>:4840`, security policy None; each tag is the variable `ns=1;s=<tag name>`; at most 100 sessions, each ending at the latest a minute after its last request; clients cannot add or delete nodes or references |
 | **Scripts** | create a token under *Users and tokens*, then `curl -H "Authorization: Bearer <token>" http://localhost:8080/api/v1/plcs` |
 | **AI agents (MCP)** | `claude mcp add --transport http simpleplc http://localhost:8080/mcp --header "Authorization: Bearer <token>"` |
 
@@ -239,7 +239,7 @@ its `--device` devices with `SIMPLEPLC_DEVICE_TOKEN` (default: its own `SIMPLEPL
 
 > [!WARNING]
 > Modbus TCP has no authentication, and OPC UA runs with security policy None (no encryption, no
-> signing). Anyone who can reach those ports can read and write the PLC.
+> signing). Anyone who can reach those ports can read and write the PLC's tags.
 
 - **Network:** keep PLCs on a network you trust, or set their `listen` addresses to `127.0.0.1` in
   Settings. The network example above publishes only the fleet's panel, on `127.0.0.1`.

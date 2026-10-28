@@ -238,6 +238,12 @@ private:
     void runLocked(const log::Author& by = log::Author::system());
     /// STOP: stops the tasks, writes the substitute values and records the "STOP" event.
     void haltLocked(const log::Author& by = log::Author::system());
+    /// Task `i` (named `task`) got its first program since power-up: the RETAIN values kept for it go in.
+    void restoreCarriedLocked(size_t i, const std::string& task);
+    /// RUN: tags with a substitute value that no running program writes and nothing has written since power-up get it.
+    void substituteUnwrittenLocked();
+    /// Starts task `i` (RUN); the first program of a RUN that had none releases the outputs from their substitute values.
+    void startTaskLocked(size_t i);
     /// What STOP and FAULT share: the tasks stop, the substitute values go out, the identity says "stopped".
     void stopProgramsLocked();
     void writeSubstituteValues();
@@ -271,6 +277,7 @@ private:
     std::shared_ptr<ProcessImage> image_;
     std::vector<std::unique_ptr<modbus::LinkPoller>> links_;
     std::shared_ptr<OutputGate> outputs_ = std::make_shared<OutputGate>();  // what the links may send
+    bool idleRun_ = false;  // RUN, but no task had a program to run: the outputs hold their substitute values
     std::unique_ptr<modbus::TcpServer> modbus_;
     std::unique_ptr<opcua::Server> opcua_;
     std::vector<std::shared_ptr<runtime::Task>> tasks_;  // shared so reloads can run unlocked
@@ -288,6 +295,8 @@ private:
     std::chrono::steady_clock::time_point retainSavedAt_{};
     std::chrono::steady_clock::time_point timeOrigin_{};  ///< where the PLC's time is zero (see TaskOptions)
     std::string retainError_;
+    std::chrono::steady_clock::time_point retainFileAt_{};  ///< when retain.json was last written
+    nlohmann::json retainCarried_ = nlohmann::json::object();  ///< task -> RETAIN values kept while it has no program
     // Taken first by everything that changes which program versions run (saves, deletes,
     // reconfiguration, open): one at a time, in order. Compiles run under it, not under mutex_
     mutable std::mutex programsMutex_;

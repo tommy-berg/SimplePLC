@@ -75,6 +75,9 @@ bool evaluateConstant(const Expr& e, Value& out, int* fault) {
             const auto& c = e.as<ast::Convert>();
             Value in;
             if (!evaluateConstant(*c.operand, in, fault)) return false;
+            if (c.saturate && in.kind == TypeKind::ULInt && in.u > static_cast<uint64_t>(INT64_MAX)) {
+                in.u = static_cast<uint64_t>(INT64_MAX);
+            }
             if (!convertValue(in, t, c.truncate, out)) {
                 if (in.kind != TypeKind::String && baseOf(t)->kind != TypeKind::String) return failed(vm::Fault::Conversion);
                 return false;

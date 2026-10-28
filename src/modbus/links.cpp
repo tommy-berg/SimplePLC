@@ -141,6 +141,10 @@ void LinkPoller::resolve() {
         }
         return t;
     };
+    // What went out stays known for a write target the change did not touch: it is not sent again for it
+    std::vector<Target> before = std::move(writes_);
+    std::vector<uint16_t> beforeWritten = std::move(written_);
+    std::vector<uint64_t> beforeOn = std::move(writtenOn_);
     reads_.clear();
     writes_.clear();
     for (const LinkMapping& m : config_.read) reads_.push_back(target(m));
@@ -195,7 +199,20 @@ void LinkPoller::resolve() {
     writeValues_.assign(words, 0);
     written_.assign(words, 0);
     writeOrigins_.assign(writes_.size(), Origin::None);
+    writeAwaiting_.assign(writes_.size(), 0);
+    heldReported_.assign(writes_.size(), 0);
     writtenOn_.assign(writes_.size(), 0);
+    size_t from = 0, to = 0;
+    for (size_t i = 0; i < writes_.size(); i++) {
+        const Target& t = writes_[i];
+        if (i < before.size() && before[i].present && t.present && before[i].type == t.type && before[i].local.area == t.local.area &&
+            before[i].local.address == t.local.address && from + t.words <= beforeWritten.size()) {
+            std::copy_n(beforeWritten.begin() + static_cast<std::ptrdiff_t>(from), t.words, written_.begin() + static_cast<std::ptrdiff_t>(to));
+            writtenOn_[i] = beforeOn[i];
+        }
+        if (i < before.size()) from += before[i].present ? before[i].words : 1;
+        to += t.present ? t.words : 1;
+    }
 }
 
 std::string LinkPoller::describe(const char* what, Area area, uint32_t address, uint32_t count,
@@ -231,7 +248,9 @@ void LinkPoller::readAll(std::vector<std::string>& errors, bool& sent) {
             std::lock_guard lock(mutex_);
             status_.requests++;
         }
-        // Each request stands on its own: one the device refuses costs only its own tags
+        // Each request stands on its own: one the device refuses costs only its own tags. One cut short (the link
+        // stops) says nothing about the device
+        if (!values && client_.lastFailure() == TcpClient::Failure::Cancelled) return;
         if (!values) {
             addError(errors, std::format("{}: {}", describe("read", r.area, r.address, r.count, r.targets, reads_), values.error()));
             continue;
@@ -251,24 +270,36 @@ void LinkPoller::readAll(std::vector<std::string>& errors, bool& sent) {
             readMask_[i] = 1;
         }
     }
-    // All values of the cycle in one step: a program never sees half of them
-    // Not after a tag change since resolve(): the next cycle resolves again
-    if (!image_->writeSlots(readSlots_, readValues_.data(), readMask_.data(), Origin::Link, tagsVersion_)) {
-        addError(errors, "the tag table changed; the next cycle uses the new one");
-    }
+    // All values of the cycle in one step: a program never sees half of them. Not after a change of the table
+    // that moved a tag since resolve(): the slots may be another tag's now. That is no fault of the device (the
+    // status stays): the values wait for the next cycle, resolved for the new table
+    if (!image_->writeSlots(readSlots_, readValues_.data(), readMask_.data(), Origin::Link, tagsVersion_)) resolve();
 }
 
 void LinkPoller::writeChanged(bool all, Outputs outputs, std::vector<std::string>& errors, bool& sent) {
     // Before the programs' first cycle the tags hold nothing they computed: nothing goes out
     if (writes_.empty() || outputs == Outputs::Pending) return;
-    image_->readSlots(writeSlots_, writeValues_.data(), writeOrigins_.data());
+    // Read under the same lock that checks the table: after a change that moved a tag, these slots may be other
+    // tags' entries, and their values must not go out under this mapping. Nothing is sent this cycle; the next one
+    // sends from the new addresses
+    if (!image_->readSlots(writeSlots_, writeValues_.data(), writeOrigins_.data(), tagsVersion_, writeAwaiting_.data())) {
+        resolve();
+        return;
+    }
     size_t off = 0;
     for (size_t i = 0; i < writes_.size(); i++) {
         const Target& t = writes_[i];
         size_t words = t.present ? t.words : 1;
+        // A tag that is new on its entries, or changed type, holds what they held, no value anybody gave it: the device
+        // keeps the value it has until the tag's writer (a program after its next cycle, a client) writes it
+        if (t.present && writeAwaiting_[i] && !heldReported_[i]) {
+            heldReported_[i] = 1;
+            log_.debug("link '{}': tag '{}' ({} {}) holds no value written for it yet; it is sent to the device once something "
+                       "writes it", config_.name, t.mapping->tag, areaName(t.local.area), t.local.address);
+        }
         // In STOP or FAULT only what something wrote (a substitute value, a client): a tag nobody has written
         // since power-up has nothing to say, and the device keeps its own value
-        bool send = t.present && !(outputs == Outputs::Substitute && writeOrigins_[i] == Origin::None);
+        bool send = t.present && !writeAwaiting_[i] && !(outputs == Outputs::Substitute && writeOrigins_[i] == Origin::None);
         if (send) {
             bool changed = !std::equal(writeValues_.begin() + static_cast<std::ptrdiff_t>(off),
                                        writeValues_.begin() + static_cast<std::ptrdiff_t>(off + words),
@@ -286,6 +317,7 @@ void LinkPoller::writeChanged(bool all, Outputs outputs, std::vector<std::string
                     std::lock_guard lock(mutex_);
                     status_.requests++;
                 }
+                if (!ok && client_.lastFailure() == TcpClient::Failure::Cancelled) return;
                 if (!ok) {
                     addError(errors, std::format("{}: {}", describe("write", t.mapping->area, static_cast<uint32_t>(t.mapping->address),
                                                                     static_cast<uint32_t>(words), {i}, writes_),
@@ -312,45 +344,68 @@ void LinkPoller::probe(std::vector<std::string>& errors) {
         std::lock_guard lock(mutex_);
         status_.requests++;
     }
-    if (!r && client_.lastFailure() != TcpClient::Failure::Device) {
+    if (!r && client_.lastFailure() == TcpClient::Failure::Transport) {
         addError(errors, std::format("read {} {} (to check that the device answers): {}", areaName(m->area), m->address, r.error()));
     }
 }
 
 void LinkPoller::flush() {
     // The final cycle at shutdown: every write tag once more (the substitute values STOP has just written),
-    // whatever was sent before, within the link's timeout
+    // whatever was sent before
     flushing_ = true;
     flushDeadline_ = Clock::now() + std::chrono::milliseconds(config_.timeoutMs);
     Outputs outputs = outputs_ ? outputs_() : Outputs::Run;
     if (outputs == Outputs::Pending) return;
-    if (image_->tagsVersion() != tagsVersion_) resolve();
+    bool read = false;
+    for (int attempt = 0; attempt < 3 && !read; attempt++) {
+        if (image_->tagsVersion() != tagsVersion_) resolve();
+        read = writes_.empty() ||
+               image_->readSlots(writeSlots_, writeValues_.data(), writeOrigins_.data(), tagsVersion_, writeAwaiting_.data());
+    }
     if (writes_.empty()) return;
-    image_->readSlots(writeSlots_, writeValues_.data(), writeOrigins_.data());
+    if (!read) {
+        log_.warn("link '{}' to {}:{}: the tag table changed while the PLC stopped; the outputs were not sent once more", config_.name,
+                  config_.host, config_.port);
+        return;
+    }
+    // The substitute values first: they are what the device must hold once this PLC is gone
+    std::vector<size_t> order;
+    std::vector<size_t> offsets(writes_.size(), 0);
     size_t off = 0;
-    size_t sentCount = 0;
-    std::string failure;
     for (size_t i = 0; i < writes_.size(); i++) {
         const Target& t = writes_[i];
-        size_t words = t.present ? t.words : 1;
-        if (t.present && !(outputs == Outputs::Substitute && writeOrigins_[i] == Origin::None)) {
-            if (stopMode_.load() == kAbort || Clock::now() >= flushDeadline_) {
-                if (failure.empty()) failure = "no time left";
-                break;
-            }
-            uint16_t out[2] = {writeValues_[off], words == 2 ? writeValues_[off + 1] : uint16_t{0}};
-            if (words == 2 && config_.wordOrder == WordOrder::Cdab) std::swap(out[0], out[1]);
-            auto ok = client_.write(t.mapping->area, static_cast<uint16_t>(t.mapping->address), std::span<const uint16_t>(out, words));
-            if (ok) sentCount++;
-            else if (failure.empty()) failure = std::format("{}: {}", describe("write", t.mapping->area, static_cast<uint32_t>(t.mapping->address),
-                                                                          static_cast<uint32_t>(words), {i}, writes_),
-                                                            ok.error());
+        offsets[i] = off;
+        off += t.present ? t.words : 1;
+        if (t.present && !writeAwaiting_[i] && !(outputs == Outputs::Substitute && writeOrigins_[i] == Origin::None)) order.push_back(i);
+    }
+    std::stable_partition(order.begin(), order.end(), [&](size_t i) { return writeOrigins_[i] == Origin::Substitute; });
+    // Each write within the link's timeout, all of them within kFlushLimitMs (a container's stop grace period is 10 s):
+    // a device that answers slowly still gets every value, one that does not answer costs a few timeouts (the
+    // client gives up for a second after three)
+    auto budget = std::min<int64_t>(int64_t{config_.timeoutMs} * static_cast<int64_t>(order.size()), kFlushLimitMs);
+    budget = std::max<int64_t>(budget, std::min<int64_t>(config_.timeoutMs, kFlushLimitMs));
+    flushDeadline_ = Clock::now() + std::chrono::milliseconds(budget);
+    size_t sentCount = 0;
+    std::string failure;
+    for (size_t i : order) {
+        const Target& t = writes_[i];
+        size_t words = t.words;
+        if (stopMode_.load() == kAbort || Clock::now() >= flushDeadline_) {
+            if (failure.empty()) failure = std::format("no time left after {} ms", budget);
+            break;
         }
-        off += words;
+        size_t at = offsets[i];
+        uint16_t out[2] = {writeValues_[at], words == 2 ? writeValues_[at + 1] : uint16_t{0}};
+        if (words == 2 && config_.wordOrder == WordOrder::Cdab) std::swap(out[0], out[1]);
+        auto ok = client_.write(t.mapping->area, static_cast<uint16_t>(t.mapping->address), std::span<const uint16_t>(out, words));
+        if (ok) sentCount++;
+        else if (failure.empty()) failure = std::format("{}: {}", describe("write", t.mapping->area, static_cast<uint32_t>(t.mapping->address),
+                                                                          static_cast<uint32_t>(words), {i}, writes_),
+                                                        ok.error());
     }
     if (!failure.empty()) {
-        log_.warn("link '{}' to {}:{}: not every output reached the device before stopping ({} sent): {}", config_.name, config_.host,
-                  config_.port, sentCount, failure);
+        log_.warn("link '{}' to {}:{}: not every output reached the device before stopping ({} of {} sent): {}", config_.name, config_.host,
+                  config_.port, sentCount, order.size(), failure);
     } else {
         log_.debug("link '{}': {} output{} sent before stopping", config_.name, sentCount, sentCount == 1 ? "" : "s");
     }
@@ -395,15 +450,30 @@ void LinkPoller::publish(bool fresh, const std::string& why) {
 }
 
 void LinkPoller::identify(Clock::time_point next) {
-    if (stopMode_.load() != kRunning || !client_.connected() || identifiedOn_ == client_.connects()) return;
+    // A new connection may be to another device (one replaced, or restarted with other firmware): what the
+    // last one said no longer holds, until this one says it
+    if (client_.connects() != seenConnects_) {
+        seenConnects_ = client_.connects();
+        std::lock_guard lock(mutex_);
+        status_.identity.reset();
+    }
+    if (identifyGaveUp_ || stopMode_.load() != kRunning || !client_.connected() || identifiedOn_ == client_.connects()) return;
+    // Unit ids 2-254 address devices behind a gateway (a device on TCP/IP itself is unit 255, or 0 or 1 by habit):
+    // its serial line answers one request at a time, and one the device does not support costs the gateway's own
+    // timeout, which would hold up the link's next requests
+    if (config_.unit > 1 && config_.unit < 255) return;
     auto now = Clock::now();
-    if (now < identifyAfter_) return;
+    // A try that said nothing for sure is made again on a later connection, or a minute later on this one
+    if (identifyTries_ > 0 && identifyTriedOn_ == client_.connects() && now < identifyRetryAt_) return;
     // Only in half the time left before the next cycle: identification never makes an exchange late
     auto slack = std::chrono::duration_cast<std::chrono::milliseconds>(next - now) / 2;
     if (slack < std::chrono::milliseconds(10)) return;
-    identifiedOn_ = client_.connects();
-    auto id = client_.readIdentity(std::min(slack, std::chrono::milliseconds(config_.timeoutMs)));
+    auto timeout = std::chrono::milliseconds(config_.timeoutMs);
+    auto allowed = std::min(slack, timeout);
+    auto id = client_.readIdentity(allowed);
     if (id) {
+        identifiedOn_ = client_.connects();
+        identifyTries_ = 0;
         bool changed = false;
         {
             std::lock_guard lock(mutex_);
@@ -411,12 +481,25 @@ void LinkPoller::identify(Clock::time_point next) {
             status_.identity = *id;
         }
         if (changed) log_.debug("link '{}': {}:{} is {} {} {}", config_.name, config_.host, config_.port, id->vendor, id->product, id->revision);
-    } else if (client_.lastFailure() == TcpClient::Failure::Device) {
-        std::lock_guard lock(mutex_);
-        status_.identity.reset();  // it answered: it does not support identification (exception 1), quietly
-    } else if (client_.lastFailure() == TcpClient::Failure::Transport) {
-        identifyAfter_ = Clock::now() + std::chrono::seconds(60);  // no answer: maybe on a later connection
+        return;
     }
+    if (client_.lastFailure() == TcpClient::Failure::Cancelled) return;
+    // For sure: not supported (exception 1), a gateway's exception 10 or 11, an answer that is none, or no answer within
+    // the link's whole timeout on a connection that stays up. Asking again would only cost the device's queue (or a
+    // gateway's serial line) the same wait again. A wait cut short by the cycle, another exception (busy, say), or a
+    // connection that broke (a device still starting after a reboot) is tried again, a few times
+    uint8_t code = client_.lastException();
+    bool final = client_.lastFailure() == TcpClient::Failure::Device ? (code == 0 || code == 1 || code == 10 || code == 11)
+                                                                    : allowed >= timeout && client_.connected();
+    // A broken connection counts as a try, though: a device that drops the connection when asked must not be asked
+    // on every reconnect
+    if (final || ++identifyTries_ >= kIdentifyTries) {
+        identifyGaveUp_ = true;
+        log_.debug("link '{}': {}:{} does not identify itself ({}); not asked again", config_.name, config_.host, config_.port, id.error());
+        return;
+    }
+    identifyTriedOn_ = client_.connects();
+    identifyRetryAt_ = Clock::now() + kIdentifyRetry;
 }
 
 void LinkPoller::cycle(Clock::time_point now) {

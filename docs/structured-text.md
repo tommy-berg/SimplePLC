@@ -149,13 +149,13 @@ time-constraint), the Modbus server and the links one level below.
 | Event | What happens |
 |---|---|
 | STOP | Tasks stop. Tags with a `substitute` value get it (written by `substitute`, not by the program). Variables keep their values. |
-| RUN after STOP | Tasks continue with the values they had (warm). |
+| RUN after STOP | Tasks continue with the values they had (warm). A RUN in which no task has a program to run (none compiles, none exists, every task is disabled) keeps the substitute values, as STOP does, until a program loads. |
 | Run-time fault in any task | **FAULT**: every task stops, tags with a `substitute` value get it, the fault (code, file, line, cycle) is recorded, nothing from the faulted cycle is copied out. Communication keeps running. |
 | RUN after a fault | Warm restart: `RETAIN` variables keep their values, every other variable gets its initial value, and `FIRST_CYCLE()` is TRUE in the first cycle. Tags keep their values. |
 | Restart (API `restart`) | Cold start, as at power-up: STOP (the links send the substitute values once more), then communication and the programs close and open again with a new process image, so tags start at 0 and forces are released; every variable, `RETAIN` included, gets its initial value and retentive memory is cleared; `FIRST_CYCLE()` is TRUE. |
-| Power-up (process start) | Tags start at 0 and variables from their initial values, except what [retentive memory](#retentive-memory) holds. Every program runs the files it last loaded with; a draft saved since does not run. The PLC powers up in the mode commanded last, as a hardware PLC does: in STOP when an operator or a token stopped it before the process ended (a fault is not a STOP: the PLC powers up in RUN), otherwise in RUN; `"autostart": false` is STOP at every power-up. A PLC that powers up in STOP gives tags with a `substitute` value their substitute value, as STOP does. |
-| Process stop (SIGTERM, SIGINT, `docker stop`) | STOP, then every link writes its `write` tags once more, so the devices get the substitute values before the process ends (each link within its `timeout_ms`). |
-| Saving a program (online change) | Takes over at the next cycle boundary. A variable keeps its value when it has the same path and its type the same definition (an enumeration whose values changed goes over by name); `VAR CONSTANT` takes the new values. The save lists in `reset` every variable that starts from its initial value. |
+| Power-up (process start) | Tags start at 0 and variables from their initial values, except what [retentive memory](#retentive-memory) holds. Every program runs the files it last loaded with; a draft saved since does not run. When those no longer compile (the tags changed while the PLC was off), the task runs nothing until the program is downloaded again, and the PLC says so in its warnings. In RUN, a tag with a `substitute` value that no running program writes and nothing has written since power-up gets its substitute value, never the 0 of a fresh image. The PLC powers up in the mode commanded last, as a hardware PLC does: in STOP when an operator or a token stopped it before the process ended (a fault is not a STOP: the PLC powers up in RUN), otherwise in RUN; `"autostart": false` is STOP at every power-up. A PLC that powers up in STOP gives tags with a `substitute` value their substitute value, as STOP does. |
+| Process stop (SIGTERM, SIGINT, `docker stop`) | STOP, then every link writes its `write` tags once more, so the devices get the substitute values before the process ends: the substitute values first, each write within the link's `timeout_ms`, all of a link's writes within 5 s (the links at once). |
+| Saving a program (online change) | Takes over at the next cycle boundary. A variable, array element or member keeps its value when it has the same path and its type the same definition (an enumeration whose values changed goes over by name), and, inside a function block instance, the instance's block is still of the same type (a `TON` replaced by a `TOF` starts afresh; a block of yours that gained a variable keeps the others; a structure that gained a member keeps the others in every element; an array that grew or shrank keeps the elements it still has); `VAR CONSTANT` takes the new values. The save lists in `reset` every variable that starts from its initial value, and for an array listed as one entry the parts of it that do (`MAIN.RECIPES[1..1000].F17`). |
 | Changing tasks (add, remove, program, priority, enabled, watchdog, real-time) | Only the tasks that change are affected; the others keep running with their values. A task that stays keeps its program's values; one that is new or switches program starts from initial values (the answer lists it in `restarted_tasks`). A task naming a program that does not exist, or one that does not compile, is refused. |
 | Changing tags | A change that would make a running program fail to compile is refused (API 409 `tag_in_use`, with the programs and their diagnostics). Forced (`?force=1`, MCP `force`), it is applied and the program faults with `F_BINDING`. |
 
@@ -183,6 +183,18 @@ table changes, a tag that moved takes its force along, and the force of a tag th
 another type is released (both logged). A force released in STOP or FAULT leaves the tag at its
 `substitute` value; released in RUN, the tag keeps the value until the program or a client writes it.
 
+**Changing the tag table.** A tag that moves (another area or address, same type) takes its value
+along, as it takes its force. The entries a tag left keep their value, a tag that changes type keeps
+its entries' bits, and a new tag shows what its entries hold. None of these was written for the tag
+that has them now: it has no origin, and a link does not send it until something writes it (its
+program after its next cycle, a client). A new tag on entries nothing has written since power-up
+holds 0, as at power-up. A tag's force is released when it changes type. In STOP or FAULT a tag that
+is new, changes type, or gets a new or changed `substitute` value gets its substitute value at once
+(a forced tag keeps its forced value); in RUN a changed substitute value is used at the next STOP or
+FAULT. Changes of descriptions, substitute values or retain flags, and new tags, do not touch what
+running programs and links exchange; a cycle running when a tag moved, changed type or was removed
+writes nothing.
+
 ## Retentive memory
 
 Tags with `"retain": true` and `RETAIN` variables keep their values across a power cycle. They are
@@ -191,10 +203,17 @@ process stops; at power-up they are restored before the programs start. The tags
 STOP writes the substitute values, so a retained output that powers up in STOP gets its substitute
 value. A power cut loses at most the last second. A cold restart (API `restart`) and a setup clear
 retentive memory. A stored value whose tag or variable is gone, is no longer retentive or has
-another type is skipped and named in the log; the next write drops it. The PLC's time (`TIME()`, the
-timers) is kept with the values and goes on from them at power-up: it stands still while the PLC is
-off, so a timer in a `RETAIN` instance goes on from its elapsed time (a power cut loses at most the
-time since the last write). Everything else starts at 0
+another type is skipped and named in the log; the next write drops it. The values of a task whose
+program does not load at power-up stay in the file and go into the program it gets next, as far as
+that program declares the same `RETAIN` variables (the same paths). An array too
+large to list element by element is kept as its bytes with its definition; like a listed one, it gives
+every element and member that keeps its path and definition its value back, whatever form the program
+lists the array in now (an array that grew, a structure that gained a member). Tags a link
+writes (what it reads from its device, its status tag) are not kept: they start from what the device
+says, so a status tag never says TRUE before the device has answered. The PLC's time (`TIME()`, the
+timers) is kept with the values, also when they do not change (at least once a minute), and goes on
+from them at power-up: it stands still while the PLC is off, so a timer in a `RETAIN` instance goes on
+from its elapsed time (a power cut loses at most a minute of it). Everything else starts at 0
 or from its initial value: set other defaults in the first cycle (see the [cookbook](#cookbook)), or
 let an HMI or another device write them. On an SD card, keep retentive values to what changes
 seldom (setpoints, totals): a value that changes every cycle rewrites the file once a second.
@@ -261,7 +280,7 @@ case. The declared type must match the tag's type:
 - **One writer per tag.** A program that stores to a tag writes it. When two tasks' programs
   both write a tag, or a program writes a tag that a link fills, the second one is refused when
   it is loaded (the program does not load; the message names the other writer), and checking
-  it reports `E_BINDING`. A program that only reads a tag is not a writer; declare it
+  it reports `E_BINDING`. A program that runs in two tasks is two writers of every tag it writes. A program that only reads a tag is not a writer; declare it
   `VAR_EXTERNAL CONSTANT` to say so.
 - Modbus writes (FC6, FC16, FC22, FC23) that would make a `float32` tag NaN or infinite get
   exception 3, and so do the API's raw area writes (HTTP 422): a write of one of its two
@@ -307,7 +326,11 @@ link is the writer of its read tags and status tag.
   the tag keeps its last value. The link's `last_error` names the request and its tags, for
   example `read input_register 100 (tag far): device returned exception 2 (illegal data address)`.
   One answer that comes too late is retried at the next cycle; only a device that fails three
-  times in a row is given a second between attempts.
+  times in a row is given a second between attempts. An answer whose unit id or protocol id is not
+  the request's is not taken. A `host` name is looked up once, and again after a failed connection;
+  a lookup longer than `timeout_ms` fails that attempt (the status still drops after `stale_ms`).
+- **Tag changes.** A change of the tag table is no failure of the device: the status stays TRUE,
+  and a link never exchanges values with entries a change has given to another tag.
 - **Down.** An unreachable device leaves the read tags at their last value: check the status
   tag (see the [cookbook](#cookbook)). OPC UA serves them as `Uncertain_LastUsableValue` while
   the status is FALSE.
@@ -322,11 +345,14 @@ link is the writer of its read tags and status tag.
   register of one device (host, port, unit, area, address): it would take turns between the
   values.
 - Changing one link restarts only that link; the others keep running.
-- **Identity.** Once per connection the link asks the device who it is (Read Device
+- **Identity.** After it connects, the link asks the device who it is (Read Device
   Identification, function 43/14, basic objects: vendor, product code, revision), only in half the
   time left before its next cycle, so the exchange is never late for it. The PLC's summary shows it as the
-  link's `identity` (`{"vendor", "product", "revision"}`), or null for a device that does not
-  support it (exception 1) or has not answered.
+  link's `identity` (`{"vendor", "product", "revision"}`), or null until the device has answered on
+  this connection. A device that answers exception 1 (not supported), 10 or 11 (from a gateway), or
+  does not answer within `timeout_ms`, is not asked again until the link restarts. A try cut short by
+  the next cycle, or another exception, is made again on a later connection or a minute later, three
+  times in all. A link with unit 2-254 (a device behind a gateway) never asks.
 - **Who writes a tag.** The tag list (`GET /api/v1/plcs/<id>/tags`) gives each tag its `writer`:
   `{"kind": "program", "task", "program"}`, `{"kind": "link", "link", "area", "address", "unit"}`
   (the device register a link reads it from) or `{"kind": "clients"}` (nothing in the PLC writes
@@ -391,8 +417,9 @@ a := 1;
 - A PROGRAM has no inputs or outputs (`E_NOT_SUPPORTED`): it exchanges data through tags.
 - `CONSTANT` is allowed on `VAR` and `VAR_EXTERNAL` only.
 - `VAR_GLOBAL CONSTANT … END_VAR` at the top of a file declares project constants (elementary
-  types, STRING, enumerations) that every POU of the PLC can use. Other `VAR_GLOBAL` is
-  `E_NOT_SUPPORTED`: programs share data through tags.
+  types, STRING, enumerations) that every POU and every `TYPE` of the PLC can use
+  (`ARRAY[1..N] OF INT`), in any order; constants defined through each other are `E_TYPE`. Other
+  `VAR_GLOBAL` is `E_NOT_SUPPORTED`: programs share data through tags.
 - Function block instances are declared in `VAR` only, never in a FUNCTION
   (`E_FB_IN_FUNCTION`) or a STRUCT. Arrays of instances are allowed in `VAR`.
 - Several names can share a declaration: `a, b, c : INT;`.
@@ -502,14 +529,20 @@ w.3 := TRUE;              (* w = 2#1001 *)
 flag := w.%X3 AND NOT w.1;
 ```
 
-A program's variables and stack take at most 16 MB (`E_LIMIT`).
+A program's variables and stack take at most 16 MB (`E_LIMIT`); the stack includes the copies calls
+with `ENO` keep (see [EN and ENO](#en-and-eno)). Monitoring, retentive memory and online change list
+every variable, array element and block member, up to 200,000 entries: an array of more than 1024
+elements, or one that would list more than 16,384 entries, is listed as one entry (its bytes), and a
+program that would still list more has its largest arrays listed as one entry each until it fits.
+Online change and retentive memory follow every element and member whichever way an array is listed,
+so an array that changes form between two programs keeps its values.
 
 ## Literals
 
 | Kind | Examples | Notes |
 |---|---|---|
 | Integer | `42`, `-7`, `1_000_000`, `2#1010_1010`, `8#777`, `16#FF` | `_` only between digits; hex digits in either case |
-| Real | `1.5`, `-0.25`, `1.0E6`, `2.5e-3` | digits on both sides of the point: `5E3`, `1.` and `.5` are `E_LITERAL` |
+| Real | `1.5`, `-0.25`, `1.0E6`, `2.5e-3` | digits on both sides of the point: `5E3`, `1.` and `.5` are `E_LITERAL`. A REAL takes the nearest binary32 value of the digits as written (rounded once, not through LREAL), an LREAL the nearest binary64 value; a literal too small for its type is 0.0 (`1.0E-50` as a REAL), and only one that rounds to infinity is `E_LITERAL_RANGE`, so the largest REAL as shown, `3.4028235E38`, is accepted |
 | Typed | `INT#-5`, `UINT#16#FF`, `WORD#16#00F0`, `REAL#2`, `LREAL#0.1` | out of range: `E_LITERAL_RANGE` |
 | Boolean | `TRUE`, `FALSE`, `BOOL#1`, `BOOL#FALSE` | a bare `1` is not a BOOL |
 | Duration | `T#1h30m`, `T#250ms`, `T#1.5s`, `TIME#-2s`, `LT#3us_500ns`, `t#1d2h` | see below |
@@ -564,7 +597,9 @@ p := p = q = r;
 ```
 
 **Evaluation order**: operands are evaluated left to right, and both operands of `AND` and `OR`
-are always evaluated (no short-circuit). Guard an index with a nested IF:
+are always evaluated (no short-circuit). The arguments of a call are evaluated left to right as
+written, in-out arguments too (`f(io := a[i], x := g(v := i))` passes `a[i]` with `i` as it was
+before `g` changed it); only `EN` comes first. Guard an index with a nested IF:
 
 <!-- wrap: body -->
 <!-- vars: values : ARRAY[1..3] OF INT; i : INT := 4; found : BOOL; -->
@@ -659,7 +694,8 @@ REAL is computed in binary32: `0.1 + 0.2 = 0.3` holds for REAL but not for LREAL
 `TIME / number`, comparisons; the same for LTIME. `T#1ms * speed_sp` turns a number of
 milliseconds from a tag into a TIME. `TIME * TIME` and `number / TIME` are
 `E_TYPE`. Dividing by an integer truncates toward zero (`T#1s / 3 = T#333ms333us333ns`);
-multiplying or dividing by a REAL rounds to the nearest nanosecond. Overflow is
+multiplying or dividing by a REAL gives the exact product or quotient rounded to the nearest
+nanosecond (ties to even), however large the duration. Overflow is
 `F_OVERFLOW`, division by zero `F_DIV_ZERO`.
 
 **Comparisons** (`= <> < > <= >=`) work on every elementary type of the same family after
@@ -674,7 +710,7 @@ source type is the argument's), `REAL_TRUNC_INT(x)` and `TRUNC_INT(x)`.
 | Conversion | Result |
 |---|---|
 | integer → integer | The same value. Not representable (`INT_TO_UINT(i)` with `i = -1`) is `F_CONVERSION`; for a constant, `E_OVERFLOW`. |
-| integer → REAL, LREAL | Nearest representable value. |
+| integer → REAL, LREAL | Nearest representable value (ties to even), rounded once from the exact integer: `LINT_TO_REAL(1152921573326323713)` is 2⁶⁰ + 2³⁷. |
 | REAL, LREAL → integer | Rounded to nearest, ties to even: 2.5 → 2, 3.5 → 4, −2.5 → −2. NaN, infinite or out of range is `F_CONVERSION`. |
 | `…_TRUNC_…`, `TRUNC_…` | Toward zero: −2.7 → −2. Bare `TRUNC(x)` is `E_NOT_SUPPORTED` (deprecated): write `TRUNC_DINT(x)`. |
 | LREAL → REAL | Rounded; beyond REAL's range is `F_CONVERSION`. |
@@ -682,10 +718,10 @@ source type is the argument's), `REAL_TRUNC_INT(x)` and `TRUNC_INT(x)`.
 | signed integer → wider bit string | `E_AMBIGUOUS` (vendors disagree on sign extension). Write `WORD_TO_DWORD(INT_TO_WORD(i))`. |
 | REAL, LREAL ↔ bit string | `E_AMBIGUOUS` (the standard copies bits, others convert the value). For the number, go through UDINT: `UDINT_TO_DWORD(REAL_TO_UDINT(x))`. |
 | BOOL → number or bit string | 0 or 1. Number or bit string → BOOL: 0 is FALSE, anything else TRUE. |
-| TIME ↔ number | Milliseconds (LTIME: nanoseconds), truncated toward zero: `TIME_TO_DINT(T#1.9ms) = 1`. Warns `W_TIME_UNIT`, because vendors use different units. |
+| TIME ↔ number | Milliseconds (LTIME: nanoseconds). To an integer truncated toward zero: `TIME_TO_DINT(T#1.9ms) = 1`; to REAL or LREAL the nearest value. From an integer exactly; from REAL or LREAL the exact value rounded once to the nearest nanosecond, ties to even: `LREAL_TO_TIME(1.5) = T#1ms500us`. Warns `W_TIME_UNIT`, because vendors use different units. |
 | TIME ↔ LTIME | The same duration. |
 | number, BOOL, TIME → STRING | Decimal text: `'-42'`, `'0.1'` (shortest text that reads back as the same REAL), `'2'`, `'1e+20'`, `'TRUE'`, `'T#1m30s'`. |
-| STRING → number | The whole string must be a decimal number (an optional sign, no spaces, no `16#`): otherwise `F_CONVERSION`. |
+| STRING → number | The whole string must be a decimal number: an optional sign, digits with `_` only between two digits (as in literals), no spaces, no `16#`; for REAL and LREAL also a fraction and an exponent, the digits of a literal or the text REAL_TO_STRING writes (`'-1.5'`, `'1_000.5'`, `'1e+20'`, `'2'`; not `'.5'` or `'5.'`). A REAL or LREAL is the nearest value, rounded once; a number too small for the type is 0.0. Anything else, or a number too large for the type, is `F_CONVERSION`. |
 | STRING → TIME, LTIME | The text of a duration literal, with or without its `T#`/`LT#` prefix, read with the literal's rules and exactly: `STRING_TO_TIME('0.5ms') = T#500us`, `STRING_TO_TIME('T#1_000ms') = T#1s`. Text no literal may be (`'T#1h75m'`, `'T#5s1h'`) is `F_CONVERSION`. |
 
 Not available: conversions between enumerations and integers, BCD conversions
@@ -739,7 +775,9 @@ END_CASE;
 - The control variable is a local `VAR` or `VAR_TEMP` integer without a subrange (`E_FOR_VAR`;
   a REAL one is `E_TYPE`). It cannot be an element, a member, an input or a tag.
 - Start, end and step have the control variable's type; `end` and `step` are evaluated once,
-  before the first pass. A constant step 0 is `E_FOR_STEP`; a step that is 0 at run time is
+  before the first pass. They cannot read the control variable
+  (`FOR i := 0 TO i + 3` is `E_FOR_VAR`: vendors differ in which value of `i` they see); compute
+  such a value into another variable first. A constant step 0 is `E_FOR_STEP`; a step that is 0 at run time is
   `F_FOR_STEP`. For an unsigned control variable a negative step is impossible: use a signed type.
 - The body must not assign the control variable or a variable read by `end` or `step`, or pass
   them as `VAR_IN_OUT` or `=>` targets (`E_FOR_VAR`). Nested loops need different variables.
@@ -783,11 +821,12 @@ WHILE i <= 5 DO
 END_WHILE;
 ```
 
-A cycle may run at most 50 million instructions (string functions count one per byte, copies
-of arrays, structures and strings one more per 8 bytes); an endless loop stops the PLC with
-`F_BUDGET`. A cycle that takes longer than the task's watchdog (`watchdog_ms`, default the
-larger of 100 ms and 10 × `cycle_ms`; a task's status shows the one in effect as
-`watchdog_effective_ms`) is `F_WATCHDOG`. Loops are for arrays and searches, not
+A cycle may run at most 50 million instructions (string functions count one more per byte
+they copy or compare, copies of arrays, structures and strings one more per 8 bytes); an
+endless loop stops the PLC with `F_BUDGET`. A cycle that uses more processor time than the
+task's watchdog (`watchdog_ms`, default the larger of 100 ms and 10 × `cycle_ms`; a task's
+status shows the one in effect as `watchdog_effective_ms`) is `F_WATCHDOG`; time in which the
+PLC's process does not run (frozen, suspended, preempted) does not count. Loops are for arrays and searches, not
 for waiting: to wait, return and check again in the next cycle (use TON).
 
 ## Functions and function blocks
@@ -910,13 +949,18 @@ END_PROGRAM
 Any call of a user function, function block, standard function or conversion can take the
 formal inputs `EN := condition` and `ENO => bool_variable`:
 
-- `EN = FALSE`: nothing runs, no inputs are assigned, the result is its type's default (0,
-  FALSE, `''`, a subrange's lower limit, an alias's own default), `=>` targets are not
-  written, and `ENO` is FALSE.
-- With `ENO` connected, a run-time fault inside the call (at any depth) does not stop the PLC.
-  The called block's instance, its in-out arguments and the tags it touched are restored to
-  their state before the call, the result is the default, `=>` targets are not written, `ENO`
-  is FALSE, and the program continues.
+- `EN` is evaluated first, wherever it is written. `EN = FALSE`: nothing runs, not even the
+  other arguments, no inputs are assigned, the result is its type's default (0, FALSE, `''`, a
+  subrange's lower limit, an alias's own default), `=>` targets are not written, and `ENO` is
+  FALSE.
+- With `ENO` connected, a run-time fault inside the call (at any depth: in `EN`, in an argument,
+  in the called code, or in storing an output that does not fit its target) does not stop the
+  PLC. The called block's instance, its in-out arguments and the tags it touched are restored to
+  their state before the call, and so is everything the calls in its arguments wrote; the result
+  is the default, `=>` targets are not written, `ENO` is FALSE, and the program continues. To be able
+  to, the call copies each place it may change before it changes it: once per call, however often
+  its arguments name it. The copies take memory and time in proportion to their size: a call with
+  `ENO` that passes a large array as an in-out argument copies the array every time it runs.
 - `F_BUDGET`, `F_WATCHDOG`, `F_BINDING` and internal faults are never caught.
 - Without `ENO`, a fault stops the PLC as usual.
 
@@ -1136,14 +1180,14 @@ then RUN (a warm restart: only `RETAIN` variables keep their values).
 | `F_DIV_ZERO` | Division by zero: integer, REAL or TIME. |
 | `F_REAL` | A REAL or LREAL operation gave infinity or NaN: `EXP(1000.0)`, `x * x` for a REAL `x` of 1.0E30. |
 | `F_DOMAIN` | Argument outside a function's domain: `SQRT(-1.0)`, `LN(0.0)`, `ASIN(2.0)`, `**` with a NaN result, negative shift count. |
-| `F_INDEX` | Array index outside its bounds; MUX selector out of range. (A ULINT index of 2⁶³ or more gives `F_CONVERSION` in this version.) |
+| `F_INDEX` | Array index outside its bounds (a ULINT one included, however large); MUX selector out of range. |
 | `F_SUBRANGE` | Value stored into a subrange variable is outside its range. |
 | `F_STRING_LENGTH` | A string is longer than the variable it is stored in. |
 | `F_STRING_POSITION` | A string position or length outside the string (LEFT, RIGHT, MID, INSERT, DELETE, REPLACE). |
 | `F_CONVERSION` | A conversion whose result does not fit: `INT_TO_UINT(i)` with `i = -1`, `REAL_TO_INT(x)` with `x = 1.0E9`, `STRING_TO_INT('4x')`. |
 | `F_FOR_STEP` | A FOR step that is 0 at run time. |
-| `F_BUDGET` | The cycle ran 50 million instructions (an endless loop). String functions count one per byte, copies one more per 8 bytes. Never caught by ENO. |
-| `F_WATCHDOG` | The cycle took longer than the task's `watchdog_ms`. Never caught by ENO. |
+| `F_BUDGET` | The cycle ran 50 million instructions (an endless loop). String functions count one more per byte they copy or compare, copies one more per 8 bytes. Never caught by ENO. |
+| `F_WATCHDOG` | The cycle used more processor time than the task's `watchdog_ms` (time the process was frozen or preempted does not count). Never caught by ENO. |
 | `F_BINDING` | A bound tag was removed or changed type. Never caught by ENO. |
 | `F_INTERNAL` | A VM invariant was broken. It should never happen: please report it. |
 
@@ -1190,7 +1234,7 @@ warnings do not stop it. The MCP tools and the API return the same fields as JSO
 | `E_CASE_OVERLAP` | A CASE value in two labels. |
 | `E_FOR_VAR`, `E_FOR_STEP` | FOR control variable or step not allowed. |
 | `E_EXIT_OUTSIDE_LOOP` | EXIT or CONTINUE outside a loop. |
-| `E_RECURSION` | A function or block calls or contains itself. |
+| `E_RECURSION` | A function or block calls or contains itself; a type is defined through itself. |
 | `E_CONSTANT_WRITE`, `E_INPUT_WRITE`, `E_OUTPUT_WRITE` | Writing a constant, an input inside its block, an instance's output from outside. |
 | `E_ACCESS` | Reading an instance's input, in-out or internal variable from outside. |
 | `E_BINDING` | VAR_EXTERNAL without a matching tag, or with the wrong type; a write to a tag that another task or a link writes. |

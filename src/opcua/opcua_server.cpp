@@ -4,7 +4,8 @@
 #include <cstdarg>
 #include <cstring>
 #include <format>
-#include <set>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <open62541/server.h>
@@ -65,13 +66,16 @@ UA_StatusCode readValue(UA_Server*, const UA_NodeId*, void*, const UA_NodeId*, v
                         UA_Boolean includeSourceTimeStamp, const UA_NumericRange* range,
                         UA_DataValue* value) {
     auto* variable = static_cast<Server::Variable*>(nodeContext);
-    if (range) {
-        value->hasStatus = true;
-        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
-        return UA_STATUSCODE_GOOD;
-    }
+    // A tag is a scalar: no index of it holds data (Part 4, NumericRange). A malformed range never gets here:
+    // open62541 answers Bad_IndexRangeInvalid for it. A status returned is the result's status, with no value
+    if (range) return UA_STATUSCODE_BADINDEXRANGENODATA;
+    // By name, where the tag is now: the node may still describe the tag before a change of the table that the
+    // event loop has not caught up with (within 100 ms); its address is not used
     const TagDef& tag = variable->tag;
-    double x = variable->server->image().readTag(tag);
+    auto sample = variable->server->image().sampleTag(tag.name);
+    if (!sample) return UA_STATUSCODE_BADNODEIDUNKNOWN;           // the tag is gone; the node follows
+    if (sample->type != tag.type) return UA_STATUSCODE_BADTYPEMISMATCH;  // its DataType is about to change
+    double x = sample->value;
     union {
         UA_Boolean b;
         UA_UInt16 u16;
@@ -92,7 +96,7 @@ UA_StatusCode readValue(UA_Server*, const UA_NodeId*, void*, const UA_NodeId*, v
     if (rc != UA_STATUSCODE_GOOD) return rc;
     value->hasValue = true;
     // A link's read tag while its device does not answer: the last value it got, not a live one (Part 8)
-    if (variable->server->image().isStale(tag.area, tag.address)) {
+    if (sample->stale) {
         value->hasStatus = true;
         value->status = UA_STATUSCODE_UNCERTAINLASTUSABLEVALUE;
     }
@@ -107,13 +111,27 @@ UA_StatusCode writeValue(UA_Server*, const UA_NodeId*, void*, const UA_NodeId*, 
                          const UA_NumericRange* range, const UA_DataValue* data) {
     auto* variable = static_cast<Server::Variable*>(nodeContext);
     if (range) return UA_STATUSCODE_BADINDEXRANGEINVALID;
-    if (!isClientWritable(variable->tag.area)) return UA_STATUSCODE_BADNOTWRITABLE;
     double x = 0;
     if (!data || !data->hasValue || !toDouble(data->value, x)) return UA_STATUSCODE_BADTYPEMISMATCH;
-    if (!variable->server->image().writeTag(variable->tag, x, Origin::OpcUa)) {
-        return UA_STATUSCODE_BADOUTOFRANGE;
+    // By name and checked under the image lock: a write lands where the tag is now, never at the entries it
+    // has left (which may be another tag's), and never in an input area it has moved to
+    switch (variable->server->image().writeClientTag(variable->tag.name, variable->tag.type, x, Origin::OpcUa)) {
+        case TagWrite::Written:    return UA_STATUSCODE_GOOD;
+        case TagWrite::UnknownTag: return UA_STATUSCODE_BADNODEIDUNKNOWN;
+        case TagWrite::OtherType:  return UA_STATUSCODE_BADTYPEMISMATCH;
+        case TagWrite::ReadOnly:   return UA_STATUSCODE_BADNOTWRITABLE;
+        case TagWrite::Refused:    return UA_STATUSCODE_BADOUTOFRANGE;
     }
-    return UA_STATUSCODE_GOOD;
+    return UA_STATUSCODE_BADINTERNALERROR;
+}
+
+// The address space is the PLC's tag table and nothing else: no client may add or delete nodes or references
+// (open62541's default access control allows it to anonymous clients). The server's own calls are not asked
+UA_Boolean refuseAddNode(UA_Server*, UA_AccessControl*, const UA_NodeId*, void*, const UA_AddNodesItem*) { return false; }
+UA_Boolean refuseAddReference(UA_Server*, UA_AccessControl*, const UA_NodeId*, void*, const UA_AddReferencesItem*) { return false; }
+UA_Boolean refuseDeleteNode(UA_Server*, UA_AccessControl*, const UA_NodeId*, void*, const UA_DeleteNodesItem*) { return false; }
+UA_Boolean refuseDeleteReference(UA_Server*, UA_AccessControl*, const UA_NodeId*, void*, const UA_DeleteReferencesItem*) {
+    return false;
 }
 
 struct LogContext {
@@ -176,6 +194,11 @@ std::expected<uint16_t, net::NetError> Server::start(const Options& options) {
         UA_ServerConfig_clear(&config);
         return std::unexpected(net::NetError{"cannot configure the OPC UA server"});
     }
+
+    config.accessControl.allowAddNode = refuseAddNode;
+    config.accessControl.allowAddReference = refuseAddReference;
+    config.accessControl.allowDeleteNode = refuseDeleteNode;
+    config.accessControl.allowDeleteReference = refuseDeleteReference;
 
     // A client that crashes leaves its sessions behind until they time out, and the 100 session slots are
     // shared by every client: whatever timeout a client asks for, its sessions end a minute after its
@@ -279,18 +302,28 @@ void Server::run() {
 void Server::syncTags() {
     syncedTagsVersion_ = image_.tagsVersion();
     std::vector<TagDef> tags = image_.tags();
+    std::unordered_map<std::string_view, const TagDef*> byName;
+    byName.reserve(tags.size());
+    for (const TagDef& tag : tags) byName.emplace(tag.name, &tag);
 
-    std::set<std::string> wanted;
-    for (const TagDef& tag : tags) wanted.insert(tag.name);
+    // Reads and writes go by name, so a node outlives a move of its tag; it is made again only when its DataType
+    // or its access level change. A description is written in place: a monitored item on the node goes on
     for (auto it = variables_.begin(); it != variables_.end();) {
-        auto match = std::find_if(tags.begin(), tags.end(), [&](const TagDef& t) { return t.name == it->first; });
-        if (match == tags.end() || !(*match == it->second->tag)) {
-            UA_Server_deleteNode(server_, it->second->nodeId, true);
-            UA_NodeId_clear(&it->second->nodeId);
+        Variable& v = *it->second;
+        auto match = byName.find(it->first);
+        if (match == byName.end() || match->second->type != v.tag.type ||
+            isClientWritable(match->second->area) != isClientWritable(v.tag.area)) {
+            UA_Server_deleteNode(server_, v.nodeId, true);
+            UA_NodeId_clear(&v.nodeId);
             it = variables_.erase(it);
-        } else {
-            ++it;
+            continue;
         }
+        const TagDef& tag = *match->second;
+        if (tag.description != v.tag.description) {
+            UA_Server_writeDescription(server_, v.nodeId, UA_LOCALIZEDTEXT(cstr("en-US"), cstr(tag.description)));
+        }
+        v.tag = tag;
+        ++it;
     }
     for (const TagDef& tag : tags) {
         if (!variables_.contains(tag.name)) addVariable(tag);

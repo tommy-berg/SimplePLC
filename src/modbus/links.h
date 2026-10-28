@@ -73,8 +73,9 @@ struct LinkStatus {
     std::string lastError;          ///< of the last cycle; empty when it succeeded
     int64_t lastRequestAgoMs = -1;  ///< -1 before the first request
     int64_t lastSuccessAgoMs = -1;
-    /// What the device says it is (Read Device Identification, once per connection); none when it
-    /// does not support it or has not answered it yet
+    /// What the device says it is (Read Device Identification, after a new connection); none when it
+    /// has not answered it on this connection: it does not support it, it is behind a gateway (unit
+    /// 2-254), or it has not been asked yet
     std::optional<TcpClient::Identity> identity;
 };
 
@@ -99,7 +100,11 @@ enum class Outputs : uint8_t {
  * so the status always says whether the device answers.
  *
  * Tags are resolved by name when the tag table changes; one that no longer exists
- * is skipped and reported. Thread-safe.
+ * is skipped and reported. A cycle never exchanges values with entries a change of the
+ * table has given to another tag: it resolves again and sends nothing in that cycle. A
+ * tag that moves takes its value along; a write tag that is new on its entries (where
+ * something else had written) or changed type is not sent until something has written it:
+ * what its entries held is no value of it. Thread-safe.
  */
 class LinkPoller {
 public:
@@ -111,11 +116,18 @@ public:
     LinkPoller(const LinkPoller&) = delete;
     LinkPoller& operator=(const LinkPoller&) = delete;
 
+    /// The longest the final writes at shutdown take, however many tags and however slow the device.
+    static constexpr int kFlushLimitMs = 5000;
+    /// Read Device Identification: tries that say nothing for sure (cut short by the cycle, an exception other
+    /// than 1, 10 or 11) before the link stops asking, and the wait before one is made again on the same connection.
+    static constexpr int kIdentifyTries = 3;
+    static constexpr std::chrono::seconds kIdentifyRetry{60};
+
     void start();
     /// Asks the thread to end, without waiting for it. With `flush`, it first writes every write tag
-    /// once more (the substitute values at shutdown), within the link's timeout; without, it ends at once,
-    /// even in the middle of a request. `clearStatus`: the status tag goes FALSE (not when another
-    /// link that takes this one's place writes it).
+    /// once more (the substitute values at shutdown, first), each write within the link's timeout and all
+    /// of them within kFlushLimitMs; without, it ends at once, even in the middle of a request.
+    /// `clearStatus`: the status tag goes FALSE (not when another link that takes this one's place writes it).
     void requestStop(bool flush, bool clearStatus = true);
     /// requestStop(false) and waits for the thread (a few milliseconds).
     void stop();
@@ -159,8 +171,10 @@ private:
     /// Publishes the status: LinkStatus, the status tag (every time: nothing else may leave it wrong),
     /// the read tags' stale marks, and a log line when it changes.
     void publish(bool fresh, const std::string& why);
-    /// Once per connection, in the time left before the next cycle (`next`), never delaying it: asks the
-    /// device who it is. A device that does not answer is asked again on a later connection only.
+    /// After a new connection, in the time left before the next cycle (`next`), never delaying it: asks the
+    /// device who it is. A device that answers exception 1, 10 or 11, or not within timeout_ms, is not asked
+    /// again; a try cut short by the cycle, or another exception, is made again (kIdentifyTries in all) on a
+    /// later connection or kIdentifyRetry later.
     void identify(Clock::time_point next);
     void setStatusTag(bool ok);
     std::string describe(const char* what, Area area, uint32_t address, uint32_t count, const std::vector<size_t>& targets,
@@ -185,6 +199,8 @@ private:
     std::vector<Slot> writeSlots_;
     std::vector<uint16_t> writeValues_, written_;
     std::vector<Origin> writeOrigins_;
+    std::vector<uint8_t> writeAwaiting_;  ///< per write target: its entries await a write (ProcessImage::awaitingWrite())
+    std::vector<uint8_t> heldReported_; ///< per write target: that it waits for a write has been logged
     std::vector<uint64_t> writtenOn_;   ///< per write target: the connection written_ went out on (0: none)
     uint64_t sinceRefresh_ = 0;
     bool fresh_ = false;                ///< the published status
@@ -194,8 +210,12 @@ private:
     std::string lastErrorText_;
     Clock::time_point lastSuccess_{};
     Clock::time_point flushDeadline_{};
-    uint64_t identifiedOn_ = 0;         ///< the connection identification was asked on (0: none yet)
-    Clock::time_point identifyAfter_{}; ///< a device that did not answer it: not before
+    uint64_t identifiedOn_ = 0;         ///< the connection the device identified itself on (0: none yet)
+    uint64_t seenConnects_ = 0;         ///< the connection the published identity belongs to
+    bool identifyGaveUp_ = false;       ///< not supported, no answer within timeout_ms, or kIdentifyTries tries
+    int identifyTries_ = 0;             ///< tries that said nothing for sure (cut short, another exception)
+    uint64_t identifyTriedOn_ = 0;      ///< the connection of the last such try
+    Clock::time_point identifyRetryAt_{};  ///< on that connection, not before
 
     mutable std::mutex mutex_;  // guards the members below
     LinkStatus status_;

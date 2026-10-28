@@ -46,7 +46,7 @@ struct TaskConfig {
     int cycleMs = 10;
     bool enabled = true;
     int priority = 0;       ///< 1–98 real-time priority (with "realtime"); 0: normal scheduling
-    int watchdogMs = 0;     ///< wall-clock limit per cycle; 0: max(100 ms, 10 × cycle_ms)
+    int watchdogMs = 0;     ///< processor time a cycle may use; 0: max(100 ms, 10 × cycle_ms)
 
     bool operator==(const TaskConfig&) const = default;
 };

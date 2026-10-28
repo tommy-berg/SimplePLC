@@ -304,8 +304,11 @@ async function exportRegisterMap(ctx, known) {
 
 // ───────────────────────────── Modify and Force ─────────────────────────────
 
-/// Numbers typed without a keyboard (field display): a kiosk browser has none.
+/// Numbers typed without a keyboard (field display): a kiosk browser has none. As on a calculator, the
+/// first digit replaces the value shown (the current one); ⌫ and − edit it instead.
 function keypad(input) {
+    let fresh = true;
+    input.addEventListener('input', e => { if (e.isTrusted) fresh = false; });  // typed on a keyboard
     const key = (k, label, cls) => h('button', { type: 'button', class: cls, 'aria-label': k === 'back' ? 'Delete' : null, dataset: { k } }, label);
     const pad = h('div', { class: 'keypad', role: 'group', 'aria-label': 'Keypad' },
         key('7', '7'), key('8', '8'), key('9', '9'), key('back', '⌫'),
@@ -315,8 +318,9 @@ function keypad(input) {
     pad.addEventListener('click', e => {
         const b = e.target.closest('button');
         if (!b) return;
-        let v = input.value;
         const k = b.dataset.k;
+        let v = fresh && /^[0-9.]$/.test(k) ? '' : input.value;
+        fresh = false;
         if (k === 'back') v = v.slice(0, -1);
         else if (k === 'clear') v = '';
         else if (k === '-') v = v.startsWith('-') ? v.slice(1) : `-${v}`;
@@ -704,16 +708,16 @@ const PROBE_AREAS = ['discrete_input', 'input_register', 'coil', 'holding_regist
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 function addDevice(ctx) {
-    const plc = ctx.plc;
-    const config = ctx.config;
+    let plc = ctx.plc;
+    let config = ctx.config;   // replaced by the newest when someone else changes it before Create
     const id = plc.id;
     if (!isAdmin()) {
         return { el: h('div', { class: 'empty' }, h('p', { class: 'empty-title' }, 'Add device'), h('p', { class: 'muted' }, 'An administrator adds devices.')) };
     }
     /// Reads what the device offers (its identity and the first entries of each area) without writing anything
     const probe = body => api('POST', `/plcs/${enc(id)}/probe`, body);
-    const existing = new Set(config.tags.map(t => t.name.toLowerCase()));
-    const linkNames = new Set(config.links.map(l => l.name));
+    let existing = new Set(config.tags.map(t => t.name.toLowerCase()));
+    let linkNames = new Set(config.links.map(l => l.name));
     let n = 1;
     while (linkNames.has(`io${n}`)) n++;
 
@@ -1063,11 +1067,28 @@ function addDevice(ctx) {
         }
         create.disabled = true;
         try {
-            const r = await configRequest('PATCH', `/plcs/${enc(id)}`, { tags: [...config.tags, ...p.tags], links: [...config.links, p.link] },
-                plc.config_version, { what: 'The configuration', onReload: () => route() });
-            if (r === null) {
-                create.disabled = false;
-                return;
+            const send = q => api('PATCH', `/plcs/${enc(id)}`, { tags: [...config.tags, ...q.tags], links: [...config.links, q.link] },
+                { headers: { 'If-Match': `"${plc.config_version}"` } });
+            try {
+                await send(p);
+            } catch (err) {
+                if (err.status !== 412) throw err;
+                // Changed by someone else since this page opened: the new link and tags go into the newest
+                // configuration (on addresses still free there), so what they added stays and the ticks too
+                plc = await api('GET', `/plcs/${enc(id)}`);
+                config = plc.config;
+                existing = new Set(config.tags.map(t => t.name.toLowerCase()));
+                linkNames = new Set(config.links.map(l => l.name));
+                const again = plan();
+                updateSummary();
+                if (again.problems.length) {
+                    showProblems(problems, { message: `The configuration changed meanwhile. ${again.problems[0]}`, problems: again.problems });
+                    create.disabled = false;
+                    return;
+                }
+                await send(again);
+                p.tags = again.tags;
+                p.link = again.link;
             }
             toast(`Created link ${p.link.name} and ${plural(p.tags.length, 'tag')}`);
             location.hash = `#/plc/${enc(id)}/io`;

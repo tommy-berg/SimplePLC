@@ -138,8 +138,8 @@ tighter) cannot change the meaning of an accepted program.
 | Retentive variables | `RETAIN` variables keep their values through RUN after a fault (warm restart) and across a power cycle (written to `retain.json` when they change, at most once a second, and at shutdown); a cold restart resets them |
 | Number of tasks | up to 8 per PLC, each running one program |
 | Scheduling | with `"realtime": true`, tasks with a `priority` (1…98) run with real-time scheduling (SCHED_FIFO on Linux, the Mach time-constraint policy on macOS); the Modbus server and the links run one priority below the lowest real-time task |
-| Cycle instruction budget | 50,000,000 VM instructions per cycle; string functions count one per byte, copies of arrays, structures and strings one more per 8 bytes (`F_BUDGET`) |
-| Cycle watchdog | `watchdog_ms` per task, default the larger of 100 ms and 10 × the cycle time (`F_WATCHDOG`) |
+| Cycle instruction budget | 50,000,000 VM instructions per cycle; string functions count one more per byte they copy or compare, copies of arrays, structures and strings one more per 8 bytes (`F_BUDGET`) |
+| Cycle watchdog | `watchdog_ms` of processor time per cycle and task, default the larger of 100 ms and 10 × the cycle time (`F_WATCHDOG`); time in which the process does not run (frozen, suspended, preempted) does not count |
 | Counter limits PVmax, PVmin | the limits of the counter's type (INT: 32767, −32768; unsigned variants: 0) |
 | Value of the FOR control variable after the loop | the first value that failed the test (`FOR i := 0 TO 5` leaves 6); if that value is outside the type, the last value; after EXIT, the value at the EXIT |
 
@@ -151,17 +151,17 @@ tighter) cannot change the meaning of an accepted program.
 | Integer division | truncates toward zero; by zero `F_DIV_ZERO` (by a constant 0: `E_DIV_ZERO`); `MIN / -1` `F_OVERFLOW` |
 | MOD | `IN1 - (IN1 / IN2) * IN2`, so the sign of the dividend; `x MOD 0` gives 0 [confirm]; `MIN MOD -1` gives 0; a constant 0 divisor is `E_DIV_ZERO` |
 | REAL and LREAL exceptions | an infinite or NaN result is `F_REAL`; division by zero `F_DIV_ZERO` (by a constant 0.0: `E_DIV_ZERO`); NaN from `EXPT`/`**` `F_DOMAIN` |
-| Evaluation of expressions | operands left to right; both operands of AND and OR always evaluated (no short-circuit) |
+| Evaluation of expressions | operands left to right; both operands of AND and OR always evaluated (no short-circuit); the arguments of a call left to right as written, in-out arguments included, except `EN`, which is evaluated first |
 | Untyped literals | take the type of the other operand, the assignment target or the parameter, also through `**`, the REAL functions, bit logic, the generic functions and calls with EN/ENO (not through ABS); otherwise DINT (LINT, ULINT when needed) and LREAL; never BOOL or TIME; an integer literal used as REAL must be exactly representable |
 | Constant folding | in the literal's type with the run-time rules (`7 / 2` = 3; `W_INT_DIVISION` when an integer division meets a REAL target) |
 | Type of an operation | the common type of its operands; `INT * INT` is INT even when stored in a DINT (`W_NARROW_ARITH`) |
 | REAL → integer | round to nearest, ties to even [confirm]; NaN, infinite or out of range `F_CONVERSION` |
 | Integer → integer conversion | value-preserving; not representable `F_CONVERSION` (a constant: `E_OVERFLOW`) |
 | Conversions involving bit strings | bit pattern: narrowing keeps the low bits, widening fills with zeros, same width reinterprets |
-| TIME ↔ number | milliseconds for TIME, nanoseconds for LTIME, truncated toward zero; `W_TIME_UNIT` on every such conversion |
-| TIME × or ÷ number | an integer divisor truncates toward zero; a REAL factor or divisor rounds to the nearest ns (ties to even) |
+| TIME ↔ number | milliseconds for TIME, nanoseconds for LTIME; to an integer truncated toward zero, to REAL/LREAL the nearest value; from REAL/LREAL the exact value rounded once to the nearest ns (ties to even); `W_TIME_UNIT` on every such conversion |
+| TIME × or ÷ number | an integer divisor truncates toward zero; with a REAL factor or divisor the exact result rounds to the nearest ns (ties to even) |
 | Number → STRING | decimal; REAL as the shortest text that reads back to the same value (`'0.1'`, `'2'`, `'1e+20'`); TIME as a duration literal |
-| STRING → number | the whole string must be a decimal number with an optional sign; otherwise `F_CONVERSION` |
+| STRING → number | the whole string must be a decimal number: an optional sign, digits with `_` only between digits; for REAL/LREAL also a fraction and an exponent (`'1_000.5'`, `'1e+20'`, not `'.5'`), the nearest value rounded once, 0.0 when too small for the type; otherwise, or too large, `F_CONVERSION` |
 | String result longer than its target | run-time fault `F_STRING_LENGTH` (no truncation) [confirm]; `W_STRING_CAPACITY` where possible at compile time |
 | String positions | 1-based; every position referred to must exist: LEFT/RIGHT `0 ≤ L ≤ LEN`, MID/DELETE/REPLACE `P ≥ 1`, `L ≥ 0`, `P + L − 1 ≤ LEN`, INSERT `0 ≤ P ≤ LEN`; otherwise `F_STRING_POSITION` [confirm] |
 | INSERT | IN2 goes after the P-th character (P = 0: in front): `INSERT('ABC', 'XY', 2) = 'ABXYC'` [confirm] |
@@ -321,7 +321,7 @@ END_PROGRAM
 | `F_CONVERSION` | conversion result not representable | yes |
 | `F_FOR_STEP` | FOR step 0 at run time | yes |
 | `F_BUDGET` | instruction budget of the cycle spent | no |
-| `F_WATCHDOG` | cycle longer than the task's watchdog | no |
+| `F_WATCHDOG` | cycle used more processor time than the task's watchdog | no |
 | `F_BINDING` | a bound tag was removed or changed type | no |
 | `F_INTERNAL` | VM invariant broken (should never happen) | no |
 
@@ -370,7 +370,6 @@ design plans but this version does not have yet.
 
 | Area | Expected | This version |
 |---|---|---|
-| Array index of type ULINT, 2⁶³ or more | `F_INDEX` | `F_CONVERSION`. |
 | Enumeration ↔ integer and BCD conversions | Provided | Not implemented (`E_TYPE`, `E_NOT_SUPPORTED`). |
 | `RETAIN` | Values kept across a power cycle | Yes: written to `retain.json` when they change (at most once a second) and at shutdown, restored at power-up; a cold restart resets them. |
 

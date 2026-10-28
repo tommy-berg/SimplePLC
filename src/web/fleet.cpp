@@ -563,6 +563,7 @@ void Fleet::poll(size_t index) {
         if (d.online) {
             d.plc = plc;
             d.everReached = true;
+            d.seenMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             d.logSeq = seq;
             d.logsStarted = logsStarted;
             d.deviceStartedMs = deviceStarted;
@@ -709,7 +710,8 @@ json Fleet::plcs() const {
         plc["device"] = {{"url", d.url},
                          {"online", d.online},
                          {"state", stateName(d.online, d.refused)},
-                         {"error", d.error.empty() ? json(nullptr) : json(d.error)}};
+                         {"error", d.error.empty() ? json(nullptr) : json(d.error)},
+                         {"seen_ms", d.seenMs ? json(d.seenMs) : json(nullptr)}};
         if (!plc.contains("warnings") || !plc["warnings"].is_array()) plc["warnings"] = json::array();
         if (!d.online) {
             plc["running"] = nullptr;  // unknown while the device does not answer (the rest is the last answer)
@@ -739,7 +741,8 @@ json Fleet::status() const {
                        {"online", d.online},
                        {"state", stateName(d.online, d.refused)},
                        {"plc", d.everReached ? json(idOf(d)) : json(nullptr)},
-                       {"error", d.error.empty() ? json(nullptr) : json(d.error)}};
+                       {"error", d.error.empty() ? json(nullptr) : json(d.error)},
+                       {"seen_ms", d.seenMs ? json(d.seenMs) : json(nullptr)}};
         if (!d.sameAs.empty()) {
             device["same_as"] = d.sameAs;
             warnings.push_back(sameDeviceWarning(d.url, d.sameAs));
@@ -787,7 +790,8 @@ std::optional<Fleet::Failure> Fleet::unavailableLocked(size_t index) const {
     const Device& d = devices_[index];
     if (stopping_) return Failure{503, "fleet_stopping", "the fleet is stopping"};
     if (d.removed) return Failure{404, "not_found", std::format("{} was removed from this fleet", d.url)};
-    if (d.refused) return Failure{503, "device_refused", std::format("{} {}", d.url, d.error)};
+    // The same answer as a request that finds out (sendNow): the device refuses the fleet's token
+    if (d.refused) return Failure{502, "device_refused", std::format("{} {}", d.url, d.error)};
     // A device the poller cannot reach gets no requests: they would only wait for timeouts
     if (!d.online) {
         return Failure{503, "device_offline", std::format("{} is offline: {}", d.url, d.error.empty() ? "it has not answered yet" : d.error)};
@@ -1033,6 +1037,7 @@ json Fleet::devices() const {
                        {"online", d.online},
                        {"state", stateName(d.online, d.refused)},
                        {"error", d.error.empty() ? json(nullptr) : json(d.error)},
+                       {"seen_ms", d.seenMs ? json(d.seenMs) : json(nullptr)},
                        {"source", d.flag ? "flag" : "added"}};
         if (!d.sameAs.empty()) device["same_as"] = d.sameAs;
         out.push_back(device);
@@ -1040,7 +1045,7 @@ json Fleet::devices() const {
     return out;
 }
 
-std::expected<json, Fleet::Failure> Fleet::addDevice(const json& body) {
+std::expected<json, Fleet::Failure> Fleet::addDevice(const json& body, const log::Author& by) {
     auto refuse = [](int status, std::string code, std::string message) { return std::unexpected(Failure{status, std::move(code), std::move(message)}); };
     if (!body.is_object() || !body.contains("url") || !body["url"].is_string()) {
         return refuse(422, "invalid", "give {\"url\": \"<the device's web address>\", \"code\": \"<its pairing code>\"} (or \"token\": an admin token)");
@@ -1089,7 +1094,10 @@ std::expected<json, Fleet::Failure> Fleet::addDevice(const json& body) {
         } else {
             int status = *paired.status == 429 ? 429 : *paired.status >= 400 && *paired.status < 500 ? 422 : 502;
             std::string code = *paired.status == 429 ? "too_many_attempts" : *paired.status == 403 ? "wrong_pairing_code" : "device_refused";
-            return refuse(status, code, std::format("{} refused the pairing: {}", *url, answerError(*paired.status, paired.body)));
+            auto refused = refuse(status, code, std::format("{} refused the pairing: {}", *url, answerError(*paired.status, paired.body)));
+            // The device's wait, passed on: whoever adopts it knows when to try the code again
+            if (status == 429) refused.error().retryAfterS = lockoutSeconds(paired.retryAfter, paired.body);
+            return refused;
         }
     } else {
         token = secret.get<std::string>();
@@ -1122,7 +1130,8 @@ std::expected<json, Fleet::Failure> Fleet::addDevice(const json& body) {
         startPollerLocked(index);
     }
     poll(index);  // online in the answer, not a second later
-    log::write(log::Level::Info, "fleet", plcId, std::format("{} added to the fleet", *url));
+    log::event(log::Level::Info, "fleet", plcId, "access", by,
+               std::format("{} added to the fleet ({})", *url, byCode ? "with a pairing code" : "with an admin token"));
     json out;
     for (const json& d : devices()) {
         if (d["url"] == *url) out = d;
@@ -1130,7 +1139,7 @@ std::expected<json, Fleet::Failure> Fleet::addDevice(const json& body) {
     return out;
 }
 
-std::expected<json, Fleet::Failure> Fleet::removeDevice(const std::string& plcId) {
+std::expected<json, Fleet::Failure> Fleet::removeDevice(const std::string& plcId, const log::Author& by) {
     std::lock_guard adopt(adoptMutex_);
     std::string url;
     std::string token;
@@ -1174,7 +1183,8 @@ std::expected<json, Fleet::Failure> Fleet::removeDevice(const std::string& plcId
                                              answerError(*f.status, f.body))
                                : std::string("the device is not reachable: revoke the fleet's token under Users and tokens on the device");
     }
-    log::write(log::Level::Info, "fleet", plcId, std::format("{} removed from the fleet{}", url, revoked ? "" : " (its token is still valid on it)"));
+    log::event(log::Level::Info, "fleet", plcId, "access", by,
+               std::format("{} removed from the fleet{}", url, revoked ? "" : " (its token is still valid on it)"));
     return out;
 }
 
