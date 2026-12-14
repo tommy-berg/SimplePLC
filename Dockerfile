@@ -7,7 +7,7 @@
 # name), SIMPLEPLC_EXAMPLE (default none: a blank PLC; or an example such as tank), SIMPLEPLC_TOKEN
 # (an administrator API token for scripts and agents, never stored). The setup code for the first
 # panel account is printed to the container's log.
-FROM alpine:3.24 AS toolchain
+FROM alpine:3.25 AS toolchain
 RUN apk add --no-cache build-base cmake git python3 linux-headers
 
 # open62541 changes rarely: its own stage, so a change to SimplePLC does not rebuild it.
