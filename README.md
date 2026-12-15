@@ -56,7 +56,7 @@ chmod +x simpleplc-linux-arm64 && mv simpleplc-linux-arm64 simpleplc
 ```
 
 ```
-SimplePLC 2.1.1
+SimplePLC 2.1.2
   Data       /home/pi/simpleplc-data
   Web panel  http://192.168.1.20:8080   (on this computer: http://localhost:8080)
   Setup code 3f1c9a2e-77b04d10   (enter it in the web panel to create your account)

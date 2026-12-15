@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(SimplePLC
-    VERSION 2.1.1
+    VERSION 2.1.2
     DESCRIPTION "Soft PLC: IEC 61131-3 Structured Text, Modbus TCP, OPC UA, web panel, REST API and MCP"
     HOMEPAGE_URL "https://github.com/tommy-berg/SimplePLC"
     LANGUAGES C CXX)
