@@ -2,7 +2,7 @@
 
 | Component | Version | License | Where |
 |-----------|---------|---------|-------|
-| [cpp-httplib](https://github.com/yhirose/cpp-httplib) | 0.60.1 | MIT | `third_party/httplib/` |
+| [cpp-httplib](https://github.com/yhirose/cpp-httplib) | 0.70.0 | MIT | `third_party/httplib/` |
 | [nlohmann/json](https://github.com/nlohmann/json) | 3.12.0 | MIT | `third_party/json/` |
 | [open62541](https://www.open62541.org) | 1.5.11 (or an installed 1.4+) | MPL-2.0 | built from its upstream source, unmodified |
 | [musl libm](https://musl.libc.org) | 1.2.6 | MIT | `third_party/musl-math/` (the double-precision elementary functions; symbols renamed, see its README) |

@@ -408,6 +408,8 @@ private:
 thread_local GuardedServer::Serving* GuardedServer::current_ = nullptr;
 
 GuardedServer::GuardedServer(const ConnectionLimits& limits) : limits_(limits) {
+    // httplib's own keep-alive loop would hand sockets to its workers without process_and_close_socket: the gate is it
+    set_keep_alive_parking(false);
     new_task_queue = [this] {
         startGate();
         return new Queue(*this);
