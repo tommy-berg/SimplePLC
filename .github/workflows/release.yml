@@ -43,7 +43,7 @@ jobs:
             cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIMPLEPLC_STATIC=ON -DSIMPLEPLC_FETCH_OPEN62541=ON &&
             cmake --build build -j"$(nproc)" &&
             strip build/simpleplc &&
-            file build/simpleplc | grep -q "statically linked" &&
+            file build/simpleplc | grep -Eq "statically linked|static-pie linked" &&
             ./build/simpleplc --version &&
             python3 security/sbom.py generate --toolchain --version "$GITHUB_REF_NAME" -o build/sbom.cdx.json'
           cp build/simpleplc simpleplc-linux-${{ matrix.arch }}
