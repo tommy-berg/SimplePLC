@@ -50,7 +50,10 @@ adds the codes of its devices (see The fleet): 409 `ambiguous`, 502 `device_refu
   address together, the address does. A correct sign-in clears only its own name's count.
   Sign-ins being checked at the same time count as failures that may still come, so parallel
   guesses cannot get past the limit; the excess is told to try again (429, `Retry-After: 1`)
-  and nobody is locked out by parallel correct sign-ins. After 5 wrong setup or pairing codes,
+  and nobody is locked out by parallel correct sign-ins. At most two sign-ins are checked at a
+  time, from all addresses together (each check is a deliberately slow hash), so a flood of
+  wrong passwords leaves the processor to the programs; the others are told to try again the
+  same way. After 5 wrong setup or pairing codes,
   or 10 wrong tokens, from one address within 10 minutes, that address waits 30 seconds. A
   waiting request is answered 429 `too_many_attempts` with the seconds in the message and in
   `Retry-After` (sign-in, setup, setup check, pairing and tokens alike; a fleet passes on the

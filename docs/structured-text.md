@@ -529,8 +529,14 @@ w.3 := TRUE;              (* w = 2#1001 *)
 flag := w.%X3 AND NOT w.1;
 ```
 
-A program's variables and stack take at most 16 MB (`E_LIMIT`); the stack includes the copies calls
-with `ENO` keep (see [EN and ENO](#en-and-eno)). Monitoring, retentive memory and online change list
+A program's variables and stack take at most 16 MB (`E_LIMIT`), as do a structure, a function block's
+variables and one call's variables; the stack includes the copies calls with `ENO` keep (see
+[EN and ENO](#en-and-eno)). Its constants, the literals and the initial values of function
+variables, take at most 16 MB too: a function sets its variables from them on every call, so a large
+table belongs in a program or function block. Types are written out member by member for online
+change and retentive memory, every part of a nested structure or block again: written out, a
+program's types take at most 32 MB, which only structures nested many levels deep with several of the
+level below in each reach. Monitoring, retentive memory and online change list
 every variable, array element and block member, up to 200,000 entries: an array of more than 1024
 elements, or one that would list more than 16,384 entries, is listed as one entry (its bytes), and a
 program that would still list more has its largest arrays listed as one entry each until it fits.
@@ -1220,7 +1226,7 @@ warnings do not stop it. The MCP tools and the API return the same fields as JSO
 | `E_PRAGMA` | A pragma whose meaning SimplePLC does not know: conditional compilation, `{error}`, OpenPLC's C code. |
 | `E_LITERAL` | Malformed literal: `5E3`, `.5`, `1__0`, `3#12`, a bad `$` escape or duration. |
 | `E_LITERAL_RANGE` | A literal or constant initial value does not fit its type, subrange or string. |
-| `E_LIMIT` | A size limit: name over 64 characters, STRING length, array dimensions or elements, 16 MB of memory, statements and expressions nested more than 100 levels, an expression more than 400 operations deep. |
+| `E_LIMIT` | A size limit: name over 64 characters, STRING length, array dimensions or elements, 16 MB of memory or of constants, types too large to write out, statements and expressions nested more than 100 levels, an expression more than 400 operations deep. |
 | `E_RESERVED` | A keyword or standard name used as a name. |
 | `E_UNDECLARED` | Unknown variable, type, member, enumeration value or function (the hint suggests the closest name). |
 | `E_DUPLICATE` | A name declared twice, or a variable named like a type, global constant or enumeration value; two PROGRAMs in one file. |

@@ -15,7 +15,8 @@ endif()
 
 option(SIMPLEPLC_FETCH_OPEN62541 "Build open62541 from source even if an installed copy exists" OFF)
 option(SIMPLEPLC_STATIC "Link the executable statically (Linux with musl, Windows)" OFF)
-set(SIMPLEPLC_OPEN62541_TAG "v1.5.9" CACHE STRING "open62541 version built when fetching")
+set(SIMPLEPLC_OPEN62541_TAG "v1.5.11" CACHE STRING "open62541 version built when fetching")
+set(SIMPLEPLC_OPEN62541_COMMIT "0efcedd79fde32de822acac48d1fc38007cea9ea" CACHE STRING "The commit that tag names (a moved tag is refused)")
 
 if(SIMPLEPLC_STATIC AND MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -105,6 +106,14 @@ else()
         GIT_SUBMODULES ""
         EXCLUDE_FROM_ALL SYSTEM)
     FetchContent_MakeAvailable(open62541)
+    # A tag can be moved after it was chosen: build only the commit it named then (its code goes into every binary)
+    find_package(Git REQUIRED)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${open62541_SOURCE_DIR}" rev-parse HEAD
+                    OUTPUT_VARIABLE _ua_commit OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _ua_result)
+    if(NOT _ua_result EQUAL 0 OR NOT _ua_commit STREQUAL SIMPLEPLC_OPEN62541_COMMIT)
+        message(FATAL_ERROR "open62541 ${SIMPLEPLC_OPEN62541_TAG} is commit '${_ua_commit}', not ${SIMPLEPLC_OPEN62541_COMMIT}: "
+                            "the tag was moved upstream, or SIMPLEPLC_OPEN62541_COMMIT belongs to another version")
+    endif()
     if(TARGET open62541 AND NOT TARGET open62541::open62541)
         add_library(open62541::open62541 ALIAS open62541)
     endif()

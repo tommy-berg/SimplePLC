@@ -16,7 +16,7 @@ struct UA_Server;
 
 namespace simpleplc::opcua {
 
-/// The open62541 version SimplePLC was built with, e.g. "v1.5.9".
+/// The open62541 version SimplePLC was built with, e.g. "v1.5.11".
 const char* libraryVersion();
 
 /**
@@ -37,12 +37,24 @@ const char* libraryVersion();
  *
  * Sessions: at most kMaxSessions, and none outlives its client's last request by
  * more than kMaxSessionTimeoutMs, whatever timeout the client asks for.
+ *
+ * Every client is anonymous, so what clients may make the server keep is bounded too:
+ * subscriptions, monitored items, their queues, message sizes and the nodes per request
+ * (Options; a request past them is refused with BadTooMany...).
  */
 class Server {
 public:
     static constexpr uint16_t kMaxSessions = 100;
     /// The longest session timeout granted, whatever a client asks for.
     static constexpr double kMaxSessionTimeoutMs = 60000.0;
+    static constexpr uint32_t kMaxSubscriptionsPerSession = 20;
+    static constexpr uint32_t kMaxSubscriptions = 500;
+    /// Monitored items of all sessions together (about 600 bytes each, with their queues of at most kMaxQueueSize).
+    static constexpr uint32_t kMaxMonitoredItems = 50000;
+    static constexpr uint32_t kMaxQueueSize = 10;
+    static constexpr uint32_t kMaxMessageBytes = 4u * 1024 * 1024;
+    /// Nodes in one Read, Write, Browse, RegisterNodes, TranslateBrowsePaths or CreateMonitoredItems request.
+    static constexpr uint32_t kMaxNodesPerRequest = 10000;
 
     struct Options {
         std::string listen = "0.0.0.0";
@@ -52,6 +64,12 @@ public:
         std::string applicationUri = "urn:simpleplc";
         uint16_t maxSessions = kMaxSessions;
         double maxSessionTimeoutMs = kMaxSessionTimeoutMs;
+        uint32_t maxSubscriptionsPerSession = kMaxSubscriptionsPerSession;
+        uint32_t maxSubscriptions = kMaxSubscriptions;
+        uint32_t maxMonitoredItems = kMaxMonitoredItems;
+        uint32_t maxQueueSize = kMaxQueueSize;
+        uint32_t maxMessageBytes = kMaxMessageBytes;
+        uint32_t maxNodesPerRequest = kMaxNodesPerRequest;
     };
 
     struct Stats {

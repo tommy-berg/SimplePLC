@@ -267,6 +267,10 @@ def check(_args):
     docker_tag = find(r"^ARG OPEN62541_TAG=(\S+)", "Dockerfile")
     if docker_tag != tag:
         problems.append(f"open62541: CMakeLists.txt fetches {tag}, the Dockerfile builds {docker_tag}")
+    commit = find(r'set\(SIMPLEPLC_OPEN62541_COMMIT "([0-9a-f]{40})"', "CMakeLists.txt")
+    docker_commit = find(r"^ARG OPEN62541_COMMIT=(\S+)", "Dockerfile")
+    if docker_commit != commit:
+        problems.append(f"open62541: CMakeLists.txt builds commit {commit}, the Dockerfile {docker_commit}")
     cache_key = find(r"key: open62541-(\S+)-src", ".github/workflows/ci.yml")
     if cache_key != tag:
         problems.append(f"open62541: CI caches the source of {cache_key}, CMakeLists.txt fetches {tag}")

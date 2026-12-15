@@ -34,58 +34,6 @@ TypeKind scalarKind(const Type* t) {
 
 uint32_t elementStride(const Type* el) { return alignUp(el->size, std::max<uint32_t>(el->align, 1)); }
 
-/// The full definition of a type, independent of its name: two types with the same signature
-/// hold the same values in the same bytes (online change keeps an opaque array only then). Sizes and
-/// strides are written out, so the signature alone describes the layout (vm/transfer.h reads it back
-/// for retentive memory).
-std::string typeSignature(const Type* t) {
-    std::string range;
-    for (const Type* r = t; r; r = r->rangeBase) {
-        if (r->hasRange) {
-            range = std::format("({}..{})", r->rangeLow, r->rangeHigh);
-            break;
-        }
-    }
-    const Type* b = baseOf(t);
-    std::string s;
-    switch (b->kind) {
-        case TypeKind::Array: {
-            s = "ARRAY[";
-            for (size_t i = 0; i < b->dims.size(); i++) s += std::format("{}{}..{}", i ? "," : "", b->dims[i].low, b->dims[i].high);
-            s += std::format("]*{} OF ", elementStride(b->element)) + typeSignature(b->element);
-            break;
-        }
-        case TypeKind::Struct: {
-            s = std::format("STRUCT/{}(", b->size);
-            for (const Field& f : b->fields) s += std::format("{}:{}@{};", f.upper, typeSignature(f.type), f.offset);
-            s += ")";
-            break;
-        }
-        case TypeKind::FunctionBlock: {
-            s = std::format("{}/{}(", b->pou ? b->pou->upper : b->name, b->size);
-            if (b->pou) {
-                for (const Symbol& sym : b->pou->symbols) {
-                    if (sym.storage != Storage::Self) continue;
-                    s += std::format("{}:{}@{}{}{}{}{};", sym.upper, sym.kind == SymKind::InOut ? "REF" : typeSignature(sym.type),
-                                     sym.offset, sym.retain ? "R" : "", sym.constant ? "C" : "",
-                                     sym.kind == SymKind::Input ? "I" : "", sym.kind == SymKind::Output ? "O" : "");
-                }
-            }
-            s += ")";
-            break;
-        }
-        case TypeKind::Enum: {
-            s = std::format("ENUM {}(", b->enumBase ? elementaryName(b->enumBase->kind) : "INT");
-            for (const EnumConstant& c : b->enumValues) s += std::format("{}={};", c.upper, c.value);
-            s += ")";
-            break;
-        }
-        case TypeKind::String: s = std::format("STRING[{}]", b->capacity); break;
-        default: s = std::string(elementaryName(b->kind)); break;
-    }
-    return s + range;
-}
-
 }  // namespace
 
 // ───────────── Initial values ─────────────
@@ -268,8 +216,13 @@ public:
             img_.bindings.push_back(vb);
         }
         img_.root = nodeOf(p_.main->instanceType);
-        chooseArrayEntries();
+        if (signaturesTooLarge_) return false;
+        if (!chooseArrayEntries()) {
+            d_.error("E_LIMIT", p_.main->ast->loc, tooManyVarsMessage(), tooManyVarsHint());
+            return false;
+        }
         addVars(p_.main->upper, p_.main->instanceType, img_.instanceOffset, 0);
+        if (signaturesTooLarge_) return false;
         for (const TagBinding& b : p_.bindings) {
             vm::VarEntry v;
             v.path = std::format("{}.{}", p_.main->upper, toUpperAscii(b.tag));
@@ -303,22 +256,30 @@ private:
     static constexpr size_t kMaxVarEntries = 200000;
 
     /// The largest number of entries an array may list (at most kMaxArrayEntries) for the whole table
-    /// to fit kMaxVarEntries: the largest arrays become one entry first.
-    void chooseArrayEntries() {
+    /// to fit kMaxVarEntries: the largest arrays become one entry first. False when even that does not fit
+    /// (refused before listing: the table would be cut short only after visiting every member).
+    bool chooseArrayEntries() {
         auto total = [&](uint64_t limit) {
             arrayEntries_ = limit;
             entries_.clear();
             return entriesOf(p_.main->instanceType) + p_.bindings.size();
         };
-        if (total(kMaxArrayEntries) <= kMaxVarEntries) return;
+        if (total(kMaxArrayEntries) <= kMaxVarEntries) return true;
         uint64_t low = 1, high = kMaxArrayEntries;  // total(high) is too many
-        if (total(low) > kMaxVarEntries) return;      // even so it does not fit: refused while listing
+        if (total(low) > kMaxVarEntries) return false;
         while (high - low > 1) {
             uint64_t mid = (low + high) / 2;
             (total(mid) <= kMaxVarEntries ? low : high) = mid;
         }
         total(low);
+        return true;
     }
+
+    static std::string tooManyVarsMessage() {
+        return std::format("the program has more than {} variables outside arrays to list for monitoring, retentive "
+                           "memory and online change", kMaxVarEntries);
+    }
+    static std::string tooManyVarsHint() { return "put many values of one kind into arrays: an array can be listed as one entry"; }
 
     /// How many entries `t` takes in the variable table (large arrays count as one).
     uint64_t entriesOf(const Type* t) {
@@ -344,6 +305,105 @@ private:
         return n;
     }
 
+    // ── Type signatures ──
+
+    /// Characters of signature text one program may hold (each type's, and the copies in its type nodes and
+    /// variable entries). A structure's signature contains its parts' signatures, so nesting repeats text: a
+    /// few lines of nested types can write out millions of members. Past this the program is refused.
+    static constexpr uint64_t kMaxSignatureText = 32u * 1024 * 1024;
+
+    /// The full definition of a type, independent of its name: two types with the same signature
+    /// hold the same values in the same bytes (online change keeps an opaque array only then). Sizes and
+    /// strides are written out, so the signature alone describes the layout (vm/transfer.h reads it back
+    /// for retentive memory). Built once per type, from its parts' signatures; empty once the program has
+    /// more signature text than kMaxSignatureText (E_LIMIT).
+    const std::string& signatureOf(const Type* t) {
+        if (auto known = signatures_.find(t); known != signatures_.end()) return known->second;
+        std::string range;
+        for (const Type* r = t; r; r = r->rangeBase) {
+            if (r->hasRange) {
+                range = std::format("({}..{})", r->rangeLow, r->rangeHigh);
+                break;
+            }
+        }
+        const Type* b = baseOf(t);
+        std::string s;
+        // A part's text is checked before it is copied in: the budget is never exceeded, even for a moment
+        auto part = [&](const std::string& text) {
+            if (!countSignature(s.size() + text.size())) return false;
+            s += text;
+            return true;
+        };
+        bool fits = true;
+        switch (b->kind) {
+            case TypeKind::Array: {
+                s = "ARRAY[";
+                for (size_t i = 0; i < b->dims.size(); i++) s += std::format("{}{}..{}", i ? "," : "", b->dims[i].low, b->dims[i].high);
+                s += std::format("]*{} OF ", elementStride(b->element));
+                fits = part(signatureOf(b->element));
+                break;
+            }
+            case TypeKind::Struct: {
+                s = std::format("STRUCT/{}(", b->size);
+                for (const Field& f : b->fields) {
+                    s += f.upper + ":";
+                    if (!(fits = part(signatureOf(f.type)))) break;
+                    s += std::format("@{};", f.offset);
+                }
+                s += ")";
+                break;
+            }
+            case TypeKind::FunctionBlock: {
+                s = std::format("{}/{}(", b->pou ? b->pou->upper : b->name, b->size);
+                if (b->pou) {
+                    for (const Symbol& sym : b->pou->symbols) {
+                        if (sym.storage != Storage::Self) continue;
+                        s += sym.upper + ":";
+                        if (sym.kind == SymKind::InOut) s += "REF";
+                        else if (!(fits = part(signatureOf(sym.type)))) break;
+                        s += std::format("@{}{}{}{}{};", sym.offset, sym.retain ? "R" : "", sym.constant ? "C" : "",
+                                         sym.kind == SymKind::Input ? "I" : "", sym.kind == SymKind::Output ? "O" : "");
+                    }
+                }
+                s += ")";
+                break;
+            }
+            case TypeKind::Enum: {
+                s = std::format("ENUM {}(", b->enumBase ? elementaryName(b->enumBase->kind) : "INT");
+                for (const EnumConstant& c : b->enumValues) s += std::format("{}={};", c.upper, c.value);
+                s += ")";
+                break;
+            }
+            case TypeKind::String: s = std::format("STRING[{}]", b->capacity); break;
+            default: s = std::string(elementaryName(b->kind)); break;
+        }
+        s += range;
+        if (!fits || !countSignature(s.size())) s.clear();
+        else signatureText_ += s.size();
+        return signatures_.emplace(t, std::move(s)).first->second;
+    }
+
+    /// Whether `size` more characters of signature text fit (E_LIMIT, reported once, when not).
+    bool countSignature(uint64_t size) {
+        if (!signaturesTooLarge_ && signatureText_ + size <= kMaxSignatureText) return true;
+        if (!signaturesTooLarge_) {
+            signaturesTooLarge_ = true;
+            d_.error("E_LIMIT", p_.main->ast->loc,
+                     std::format("the program's types are too large to describe for online change and retentive memory: "
+                                 "written out with every member of every nested structure and block, they take more than {} MB",
+                                 kMaxSignatureText / (1024 * 1024)),
+                     "nest fewer levels of structures and function blocks that each contain several of the level below");
+        }
+        return false;
+    }
+
+    /// A copy of a signature for the image (a type node's or a variable entry's), counted like the signatures.
+    std::string signatureCopy(const std::string& sig) {
+        if (!countSignature(sig.size())) return {};
+        signatureText_ += sig.size();
+        return sig;
+    }
+
     /// The layout of `t` in the image's type nodes (once per type; parts first).
     uint32_t nodeOf(const Type* t) {
         auto known = nodes_.find(t);
@@ -351,7 +411,7 @@ private:
         const Type* b = baseOf(t);
         vm::TypeNode n;
         n.size = t->size;
-        n.sig = typeSignature(t);
+        n.sig = signatureCopy(signatureOf(t));
         switch (b->kind) {
             case TypeKind::Array:
                 n.kind = vm::TypeNode::Kind::Array;
@@ -422,10 +482,7 @@ private:
         if (img_.vars.size() >= kMaxVarEntries) {
             if (!tooManyVars_) {
                 tooManyVars_ = true;
-                d_.error("E_LIMIT", p_.main->ast->loc,
-                         std::format("the program has more than {} variables outside arrays to list for monitoring, retentive "
-                                     "memory and online change", kMaxVarEntries),
-                         "put many values of one kind into arrays: an array can be listed as one entry");
+                d_.error("E_LIMIT", p_.main->ast->loc, tooManyVarsMessage(), tooManyVarsHint());
             }
             return;
         }
@@ -459,7 +516,7 @@ private:
                 v.offset = offset;
                 v.size = t->size;
                 v.flags = flags;
-                v.typeSig = signature(typeSignature(t));
+                v.typeSig = signatureCopy(signature(signatureOf(t)));
                 img_.vars.push_back(v);
                 return;
             }
@@ -546,11 +603,26 @@ private:
 
     // ── Constant pool ──
 
+    /// The constant pool holds at most this much (literals and the initial values of function variables): an
+    /// operand's offset has 29 bits, and every function's large initial values would otherwise add up unchecked.
+    static constexpr size_t kMaxConstantBytes = 16u * 1024 * 1024;
+
     uint32_t constBytes(const void* data, size_t n, size_t align = 8) {
         std::string key(static_cast<const char*>(data), n);
         auto it = constIndex_.find(key);
         if (it != constIndex_.end()) return it->second;
         size_t off = (img_.constants.size() + align - 1) / align * align;
+        if (off + n > kMaxConstantBytes) {
+            if (!tooManyConstants_) {
+                tooManyConstants_ = true;
+                d_.error("E_LIMIT", p_.main->ast->loc,
+                         std::format("the program's constants (literals and the initial values of function variables) take "
+                                     "more than {} MB", kMaxConstantBytes / (1024 * 1024)),
+                         "give large tables their values in a program or function block, whose variables keep them, "
+                         "not in a function, which sets them again from a constant on every call");
+            }
+            return 0;
+        }
         img_.constants.resize(off + n);
         std::memcpy(img_.constants.data() + off, data, n);
         uint32_t o = static_cast<uint32_t>(off);
@@ -577,12 +649,25 @@ private:
 
     // ── Temporaries in the frame ──
 
+    /// A frame holds at most this much (variables and temporaries); temporaries of nested expressions add up.
+    static constexpr uint64_t kMaxFrameBytes = 16u * 1024 * 1024;
+
     uint32_t temp(uint32_t size, uint32_t align = 8) {
-        frameTop_ = alignUp(frameTop_, std::max<uint32_t>(align, 1));
-        uint32_t off = frameTop_;
-        frameTop_ += std::max<uint32_t>(size, 1);
+        uint64_t off = (uint64_t{frameTop_} + std::max<uint32_t>(align, 1) - 1) / std::max<uint32_t>(align, 1) * std::max<uint32_t>(align, 1);
+        uint64_t top = off + std::max<uint32_t>(size, 1);
+        if (top > kMaxFrameBytes) {
+            if (!frameTooLarge_) {
+                frameTooLarge_ = true;
+                d_.error("E_LIMIT", pou_ && pou_->ast ? pou_->ast->loc : p_.main->ast->loc,
+                         std::format("'{}' needs more than 16 MB for the intermediate values of its expressions",
+                                     pou_ ? pou_->spelled : p_.main->spelled),
+                         "assign large intermediate values (arrays, structures, strings) to variables step by step");
+            }
+            return operand(Seg::Frame, 0);
+        }
+        frameTop_ = static_cast<uint32_t>(top);
         frameMax_ = std::max(frameMax_, frameTop_);
-        return operand(Seg::Frame, off);
+        return operand(Seg::Frame, static_cast<uint32_t>(off));
     }
     uint32_t tempFor(const Type* t) { return temp(t->size, std::max<uint32_t>(t->align, 1)); }
     bool isTemp(uint32_t op) const { return vm::segOf(op) == Seg::Frame && vm::offsetOf(op) >= frameBase_; }
@@ -1706,6 +1791,11 @@ private:
     uint64_t arrayEntries_ = kMaxArrayEntries;
     std::map<const Type*, uint32_t> nodes_;  // nodeOf, by type
     bool tooManyVars_ = false;
+    bool tooManyConstants_ = false;
+    bool frameTooLarge_ = false;
+    std::map<const Type*, std::string> signatures_;  // signatureOf, by type
+    uint64_t signatureText_ = 0;                     // characters of signature text so far (kMaxSignatureText)
+    bool signaturesTooLarge_ = false;
 };
 
 }  // namespace

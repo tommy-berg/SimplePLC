@@ -7,14 +7,17 @@
 # name), SIMPLEPLC_EXAMPLE (default none: a blank PLC; or an example such as tank), SIMPLEPLC_TOKEN
 # (an administrator API token for scripts and agents, never stored). The setup code for the first
 # panel account is printed to the container's log.
-FROM alpine:3.24 AS toolchain
+FROM alpine:3.25 AS toolchain
 RUN apk add --no-cache build-base cmake git python3 linux-headers
 
 # open62541 changes rarely: its own stage, so a change to SimplePLC does not rebuild it.
 # The options match the CMake build with -DSIMPLEPLC_FETCH_OPEN62541=ON.
 FROM toolchain AS open62541
-ARG OPEN62541_TAG=v1.5.9
+ARG OPEN62541_TAG=v1.5.11
+# The commit that tag names: a tag moved upstream is refused (as CMakeLists.txt refuses it)
+ARG OPEN62541_COMMIT=0efcedd79fde32de822acac48d1fc38007cea9ea
 RUN git clone --depth 1 --branch "$OPEN62541_TAG" https://github.com/open62541/open62541.git /src \
+ && test "$(git -C /src rev-parse HEAD)" = "$OPEN62541_COMMIT" \
  && cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
       -DUA_NAMESPACE_ZERO=REDUCED -DUA_ENABLE_ENCRYPTION=OFF -DUA_ENABLE_DISCOVERY_MULTICAST=OFF \
       -DUA_BUILD_EXAMPLES=OFF -DUA_BUILD_UNIT_TESTS=OFF -DUA_BUILD_TOOLS=OFF -DUA_FORCE_WERROR=OFF -DUA_LOGLEVEL=300 \

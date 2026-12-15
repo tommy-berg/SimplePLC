@@ -13,7 +13,7 @@ jobs:
     name: SBOM sources agree
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - run: python3 security/sbom.py check
 
   build:
@@ -34,17 +34,16 @@ jobs:
             cmake: -DCMAKE_CXX_COMPILER=clang++-20 -DCMAKE_C_COMPILER=clang-20
 
     steps:
-      - uses: actions/checkout@v7
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Install the compiler
         if: matrix.packages
         run: sudo apt-get update -q && sudo apt-get install -y -q ${{ matrix.packages }}
 
       - name: Cache open62541 source
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: build/_deps/open62541-src
-          key: open62541-v1.5.9-src
+          key: open62541-v1.5.11-src
 
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIMPLEPLC_FETCH_OPEN62541=ON ${{ matrix.cmake }}
@@ -143,7 +142,7 @@ jobs:
     env:
       SIMPLEPLC_TOKEN: ci-token-0123456789abcdef
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Build the image
         run: docker build -t simpleplc:ci .
       - name: Start a tank PLC, a master that polls it and a fleet

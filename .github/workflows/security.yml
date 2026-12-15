@@ -31,13 +31,13 @@ jobs:
     name: Known vulnerabilities
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: SBOM of a release build
         run: |
           docker build --target toolchain -t simpleplc-toolchain .
           docker run --rm -v "$PWD":/src -w /src simpleplc-toolchain \
             python3 security/sbom.py generate --toolchain -o sbom.cdx.json
-      - uses: anchore/scan-action@v7
+      - uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2  # v7
         with:
           sbom: sbom.cdx.json
           vex: security/vex.json
@@ -73,7 +73,7 @@ jobs:
     name: Newer upstream releases
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Compare with upstream
         env:
           GITHUB_TOKEN: ${{ github.token }}

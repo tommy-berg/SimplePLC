@@ -242,6 +242,7 @@ private:
     std::vector<Token> tokens_;
     std::map<std::string, Session> sessions_;
     std::map<std::pair<Attempt, std::string>, Failures> failures_;
+    int passwordChecks_ = 0;  // sign-ins whose password is being hashed now, from all addresses (kMaxPasswordChecks)
     std::string setupToken_;
     PairingCode pairing_;  // empty code: none
     mutable bool lastUsedDirty_ = false;  // a token's last_used is newer than the file (cleared by saveLocked)

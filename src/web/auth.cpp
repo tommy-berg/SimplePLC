@@ -38,6 +38,10 @@ constexpr size_t kMaxSessionsPerUser = 20;
 constexpr int kMaxLoginFailuresPerAddress = 20;
 constexpr auto kFailureWindow = std::chrono::minutes(10);
 constexpr auto kBlockTime = std::chrono::seconds(30);
+/// Sign-ins checked at once, from all addresses together. A check is a deliberately slow hash (0.2 s of a core
+/// here, seconds on a small board): wrong passwords from many addresses must not take the processor from the
+/// cycles, or every web worker from the panel. Beyond it a sign-in is asked to come back in a second.
+constexpr int kMaxPasswordChecks = 2;
 /// A SIMPLEPLC_TOKEN this long cannot be found by trying (the start-up warning asks for it).
 constexpr size_t kUnguessableLength = 16;
 
@@ -372,11 +376,23 @@ std::expected<std::string, AuthError> Auth::login(const std::string& name, const
     std::optional<User> user;
     {
         std::lock_guard lock(mutex_);
+        if (passwordChecks_ >= kMaxPasswordChecks) {
+            return std::unexpected(AuthError(AuthError::Busy, "too many sign-ins are being checked at once; try again in a moment", 1));
+        }
         if (auto refused = beginAttemptLocked(limits, "too many failed attempts")) return std::unexpected(*refused);
+        passwordChecks_++;
         for (const User& u : users_) {
             if (u.name == name) user = u;
         }
     }
+    // Its place is given back however the check ends
+    struct Checking {
+        Auth& auth;
+        ~Checking() {
+            std::lock_guard lock(auth.mutex_);
+            auth.passwordChecks_--;
+        }
+    } checking{*this};
 
     // Hash even for unknown users so the response time does not reveal which names exist
     bool ok = user ? verify(*user, password)

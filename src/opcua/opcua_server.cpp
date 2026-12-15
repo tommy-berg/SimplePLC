@@ -205,6 +205,24 @@ std::expected<uint16_t, net::NetError> Server::start(const Options& options) {
     // last request, so a crashed or reconnect-looping HMI cannot lock the others out for longer
     config.maxSessions = options.maxSessions;
     config.maxSessionTimeout = options.maxSessionTimeoutMs;
+    // open62541 leaves these unlimited: one anonymous client could make the server keep subscriptions and
+    // monitored items (each with its sampled state and queued values) until the device's memory is gone
+    config.maxSubscriptionsPerSession = options.maxSubscriptionsPerSession;
+    config.maxSubscriptions = options.maxSubscriptions;
+    config.maxMonitoredItems = options.maxMonitoredItems;
+    config.maxMonitoredItemsPerSubscription = options.maxMonitoredItems;
+    config.queueSizeLimits = {1, options.maxQueueSize};
+    config.maxNotificationsPerPublish = options.maxNodesPerRequest;
+    // Messages a client sends are buffered until complete: at most this much per message (our requests are small)
+    config.tcpMaxMsgSize = options.maxMessageBytes;
+    config.tcpMaxChunks = options.maxMessageBytes / std::max<UA_UInt32>(config.tcpBufSize, 8192) + 1;
+    config.maxNodesPerRead = options.maxNodesPerRequest;
+    config.maxNodesPerWrite = options.maxNodesPerRequest;
+    config.maxNodesPerBrowse = options.maxNodesPerRequest;
+    config.maxNodesPerRegisterNodes = options.maxNodesPerRequest;
+    config.maxNodesPerTranslateBrowsePathsToNodeIds = options.maxNodesPerRequest;
+    config.maxNodesPerMethodCall = options.maxNodesPerRequest;
+    config.maxMonitoredItemsPerCall = options.maxNodesPerRequest;
 
     UA_LocalizedText_clear(&config.applicationDescription.applicationName);
     config.applicationDescription.applicationName = UA_LOCALIZEDTEXT_ALLOC("en-US", cstr(options.name));

@@ -448,7 +448,7 @@ private:
                 Type* t = p_.types.newType();
                 t->kind = TypeKind::Struct;
                 t->name = what;
-                uint32_t offset = 0;
+                uint64_t offset = 0;  // 64 bits: members of up to 16 MB each must not wrap the sum around
                 uint32_t align = 1;
                 for (VarDecl& decl : spec.fields) {
                     const Type* ft = decl.type ? buildType(*decl.type, nullptr, what) : nullptr;
@@ -467,14 +467,18 @@ private:
                             d_.error("E_DUPLICATE", n.loc, std::format("member '{}' is declared twice", n.spelled));
                             continue;
                         }
-                        offset = alignUp(offset, ft->align);
-                        t->fields.push_back({n.upper, n.spelled, ft, offset, decl.init.get()});
+                        offset = alignUp64(offset, ft->align);
+                        t->fields.push_back({n.upper, n.spelled, ft, static_cast<uint32_t>(offset), decl.init.get()});
                         offset += ft->size;
                         align = std::max(align, ft->align);
+                        if (offset > kMaxDataBytes) {
+                            d_.error("E_LIMIT", spec.loc, std::format("{} takes more than 16 MB; the limit is 16 MB", what));
+                            return nullptr;
+                        }
                     }
                 }
                 t->align = align;
-                t->size = alignUp(offset, align);
+                t->size = static_cast<uint32_t>(alignUp64(offset, align));
                 for (Field& f : t->fields) {
                     if (f.init) {
                         Ctx ictx;
@@ -504,6 +508,7 @@ private:
     }
 
     static uint32_t alignUp(uint32_t v, uint32_t a) { return a <= 1 ? v : (v + a - 1) / a * a; }
+    static uint64_t alignUp64(uint64_t v, uint64_t a) { return a <= 1 ? v : (v + a - 1) / a * a; }
     static constexpr uint32_t kMaxDataBytes = 16u * 1024 * 1024;
 
     /// A constant integer expression (array bounds, string lengths, enum values).
@@ -867,12 +872,14 @@ private:
     }
 
     void layout(PouInfo& pou) {
-        uint32_t self = 0, frame = 0, selfAlign = 8;
-        auto place = [&](Symbol& s, uint32_t& cursor) {
+        // 64 bits: variables of up to 16 MB each must not wrap the sum around (refused past 16 MB below)
+        uint64_t self = 0, frame = 0;
+        uint32_t selfAlign = 8;
+        auto place = [&](Symbol& s, uint64_t& cursor) {
             uint32_t size = s.kind == SymKind::InOut ? 4 : s.type->size;
             uint32_t align = s.kind == SymKind::InOut ? 4 : std::max<uint32_t>(s.type->align, 1);
-            cursor = alignUp(cursor, align);
-            s.offset = cursor;
+            cursor = alignUp64(cursor, align);
+            s.offset = static_cast<uint32_t>(std::min<uint64_t>(cursor, kMaxDataBytes));
             cursor += size;
             selfAlign = std::max(selfAlign, align);
         };
@@ -898,14 +905,20 @@ private:
                 if (s.kind != SymKind::InOut) inst->fields.push_back({s.upper, s.spelled, s.type, s.offset, s.init});
             }
             inst->align = selfAlign;
-            inst->size = alignUp(std::max<uint32_t>(self, 1), selfAlign);
-            if (inst->size > kMaxDataBytes) {
-                d_.error("E_LIMIT", pou.ast->loc, std::format("'{}' needs {} bytes; the limit is 16 MB", pou.spelled, inst->size));
+            uint64_t size = alignUp64(std::max<uint64_t>(self, 1), selfAlign);
+            if (size > kMaxDataBytes) {
+                d_.error("E_LIMIT", pou.ast->loc, std::format("'{}' needs {} bytes; the limit is 16 MB", pou.spelled, size));
             }
+            inst->size = static_cast<uint32_t>(std::min<uint64_t>(size, kMaxDataBytes));
             pou.instanceType = inst;
             pou.instanceSize = inst->size;
         }
-        pou.frameSize = alignUp(frame, 8);
+        uint64_t frameSize = alignUp64(frame, 8);
+        if (frameSize > kMaxDataBytes) {
+            d_.error("E_LIMIT", pou.ast->loc,
+                     std::format("'{}' needs {} bytes for the variables of one call; the limit is 16 MB", pou.spelled, frameSize));
+        }
+        pou.frameSize = static_cast<uint32_t>(std::min<uint64_t>(frameSize, kMaxDataBytes));
     }
 
     // ───────────── Tags ─────────────

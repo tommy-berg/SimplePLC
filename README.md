@@ -81,7 +81,7 @@ registers, high word first. Outputs can have a **substitute value**, which is wr
 | Client | How |
 |--------|-----|
 | **Modbus TCP** (HMIs, Factory I/O, pymodbus, QModMaster) | port 502, any unit id, addresses from 0; functions 1–6, 15, 16, 17, 22, 23 and 43/14 (other codes: exception 1; 128–255, reserved for exceptions, are not answered) |
-| **OPC UA** (UaExpert, Ignition, Node-RED) | `opc.tcp://<host>:4840`, security policy None; each tag is the variable `ns=1;s=<tag name>`; at most 100 sessions, each ending at the latest a minute after its last request; clients cannot add or delete nodes or references |
+| **OPC UA** (UaExpert, Ignition, Node-RED) | `opc.tcp://<host>:4840`, security policy None; each tag is the variable `ns=1;s=<tag name>`; at most 100 sessions, each ending at the latest a minute after its last request; at most 20 subscriptions per session and 500 in all, 50,000 monitored items in all (queues of up to 10 values), 10,000 nodes per request and 4 MB per message; clients cannot add or delete nodes or references |
 | **Scripts** | create a token under *Users and tokens*, then `curl -H "Authorization: Bearer <token>" http://localhost:8080/api/v1/plcs` |
 | **AI agents (MCP)** | `claude mcp add --transport http simpleplc http://localhost:8080/mcp --header "Authorization: Bearer <token>"` |
 
@@ -263,7 +263,7 @@ You need a C++23 compiler (GCC 13 or later, or Clang 19 or later) and CMake 3.24
 `cmake -B build && cmake --build build -j` builds `./build/simpleplc`.
 
 - **open62541:** an installed open62541 1.4+ is used when found. Otherwise (or with
-  `-DSIMPLEPLC_FETCH_OPEN62541=ON`), open62541 1.5.9 is built from source, which needs Python 3 and Git.
+  `-DSIMPLEPLC_FETCH_OPEN62541=ON`), open62541 1.5.11 is built from source, which needs Python 3 and Git.
 - **Static builds:** `-DSIMPLEPLC_STATIC=ON` links statically (with musl, as the releases do). The
   Dockerfile builds the same static binary for any platform Docker can build for.
 
