@@ -436,9 +436,11 @@ private:
         List body;
         uint64_t each = pair(O.element, N.element, 0, 0, oFlags, nFlags, body);
         if (body.ops.empty()) return 0;
-        // A run of whole elements laid out alike is one copy; anything else a loop per dimension
+        // A run of whole elements laid out alike is one copy; anything else a loop per dimension. The copy must cover
+        // the whole element: a member after it keeps its initial value (new, another type, a constant), and one copy
+        // over all elements would carry old bytes into it
         const bool run = body.ops.size() == 1 && body.ops[0].kind == Op::Kind::Copy && body.ops[0].from == 0 &&
-                         body.ops[0].to == 0 && O.stride == N.stride && body.ops[0].size <= N.stride;
+                         body.ops[0].to == 0 && O.stride == N.stride && body.ops[0].size == to_[N.element].size;
         auto emit = [&](auto&& self, size_t d, uint64_t from, uint64_t to) -> void {
             const uint64_t count = static_cast<uint64_t>(hi[d] - lo[d]) + 1;
             const bool last = d + 1 == dims;

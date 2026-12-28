@@ -59,6 +59,7 @@ struct Type {
     std::string name;          ///< as shown in messages: INT, STRING[80], ARRAY[1..3] OF INT, Valve
     uint32_t size = 0;         ///< bytes
     uint32_t align = 1;
+    uint32_t depth = 0;        ///< levels of arrays, structures and blocks inside each other (0: none)
 
     // STRING[capacity]: 2-byte length followed by `capacity` bytes
     uint32_t capacity = 0;
@@ -129,6 +130,8 @@ public:
 
     static constexpr uint32_t kDefaultStringLength = 254;
     static constexpr uint32_t kMaxStringLength = 65535;
+    /// Types nest at most this deep: the compiler, online change and retentive memory recurse along them.
+    static constexpr uint32_t kMaxDepth = 100;
 
 private:
     std::deque<std::unique_ptr<Type>> owned_;

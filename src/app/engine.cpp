@@ -247,9 +247,7 @@ bool Engine::coldRestart(const std::shared_ptr<Instance>& instance, const log::A
         // Replaced meanwhile (a setup): opening the old one again would be a second PLC on the same devices
         if (!instance || instance != instance_) return false;
     }
-    instance->close();
-    instance->clearRetained();
-    instance->open(true, by);  // a restart someone asked for ends in RUN, also after the next power-up
+    instance->coldRestart(by);
     return true;
 }
 

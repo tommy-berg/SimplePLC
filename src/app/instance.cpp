@@ -252,6 +252,21 @@ void Instance::close() {
     closeLocked(retired, true);
 }
 
+void Instance::coldRestart(const log::Author& by) {
+    {
+        std::lock_guard lock(mutex_);
+        restartMode_ = true;  // a restart someone asked for ends in RUN, also after the next power-up
+        if (by.kind != "system") recordModeLocked(true);
+    }
+    close();
+    clearRetained();
+    std::lock_guard order(programsMutex_);
+    std::lock_guard lock(mutex_);
+    bool run = restartMode_.value_or(true);
+    restartMode_.reset();
+    openLocked(run, by);
+}
+
 // ───────────────────────────── retentive memory ─────────────────────────────
 
 namespace {
@@ -1203,14 +1218,23 @@ std::expected<std::string, std::pair<int, std::string>> Instance::deleteProgram(
 
 void Instance::run(const log::Author& by) {
     std::lock_guard lock(mutex_);
-    // Recorded whether or not it changes anything: a STOP in FAULT keeps the PLC stopped across a power cut
-    if (by.kind != "system") recordModeLocked(true);
+    commandModeLocked(true, by);
     runLocked(by);
+}
+
+void Instance::commandModeLocked(bool run, const log::Author& by) {
+    if (by.kind == "system") return;
+    // Recorded whether or not it changes anything: a STOP in FAULT keeps the PLC stopped across a power cut
+    recordModeLocked(run);
+    if (!restartMode_) return;
+    // In the middle of a cold restart, where nothing runs that could stop or start: the PLC opens in this mode
+    if (*restartMode_ != run && !running_) log_.event(log::Level::Info, "mode", by, "{}", run ? "RUN" : "STOP");
+    restartMode_ = run;
 }
 
 void Instance::halt(const log::Author& by) {
     std::lock_guard lock(mutex_);
-    if (by.kind != "system") recordModeLocked(false);
+    commandModeLocked(false, by);
     haltLocked(by);
 }
 

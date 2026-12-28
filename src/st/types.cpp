@@ -172,6 +172,7 @@ const Type* TypeTable::array(const Type* element, std::vector<ArrayDim> dims) {
     t->size = total > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
                                                             : static_cast<uint32_t>(total);
     t->align = element->align;
+    t->depth = element->depth + 1;
     t->dims = std::move(dims);
     const Type* out = t.get();
     owned_.push_back(std::move(t));

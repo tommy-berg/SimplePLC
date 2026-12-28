@@ -125,8 +125,9 @@ tighter) cannot change the meaning of an accepted program.
 | Maximum array elements | 16,777,216 per array |
 | Maximum size of a type or instance | 16 MB |
 | Maximum memory of a program (variables and stack) | 16 MB |
-| Enumeration values, structure members, POUs, parameters | no fixed limit (within the memory limit) |
-| Nesting of statements, expressions and calls | 100 levels, statements and expressions counted together; an expression at most 400 operations deep (`E_LIMIT`). Recursion is refused, so the stack depth is computed at compile time. |
+| Enumeration values, structure members, POUs, parameters | no fixed limit (within the memory limit); a structure has at least one member |
+| Nesting of types | arrays, structures and function blocks at most 100 levels inside each other; a chain of at most 100 declarations that each need one declared later (`E_LIMIT`) |
+| Nesting of statements, expressions and calls | 100 levels, statements and expressions counted together; an expression at most 400 operations deep; `ADD`, `MUL`, `AND`, `OR` and `XOR` at most 400 inputs (`E_LIMIT`). Recursion is refused, so the stack depth is computed at compile time. |
 | Integer types | two's complement, 8/16/32/64 bits |
 | REAL, LREAL | IEEE 754 binary32 and binary64; each computed in its own width; round to nearest even. Results are bit-identical on every platform: the transcendental functions (SIN, COS, TAN, ASIN, ACOS, ATAN, ATAN2, EXP, LN, LOG, EXPT) are musl 1.2.6's, built into SimplePLC with no fused multiply-add; a REAL result is the LREAL function rounded once. Measured error on 50,000 inputs each: LREAL at most 0.86 ulp (ATAN2 1.29 ulp), REAL at most 0.5 ulp; SQRT is correctly rounded |
 | TIME, LTIME representation | signed 64-bit count of nanoseconds |

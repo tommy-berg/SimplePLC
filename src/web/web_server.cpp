@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <condition_variable>
 #include <format>
 #include <limits>
 #include <list>
@@ -270,6 +271,8 @@ constexpr auto kPeekInterval = std::chrono::milliseconds(50);
 /// A connection that is closed after an answer is kept this long to read what the client still sends: closing
 /// a socket with unread bytes makes the system reset it, and the client may lose the answer.
 constexpr auto kLinger = std::chrono::seconds(2);
+/// How long an answer in progress may take once the server stops; then its connection is shut down.
+constexpr auto kStopGrace = std::chrono::seconds(1);
 /// Connections being closed that way at once; more are closed at once.
 constexpr size_t kMaxLingering = 256;
 
@@ -322,8 +325,8 @@ public:
     /// connections still arriving, and has no deadline (a live stream lasts while someone watches).
     static void handling();
 
-    /// The gate's end, when the server stops: the connections it holds are closed, reads in progress end, and
-    /// the workers are waited for.
+    /// The gate's end, when the server stops: the connections it holds are closed, reads in progress end, answers
+    /// in progress get kStopGrace to be sent, and the workers are waited for.
     void shutdownGate();
 
 private:
@@ -392,6 +395,7 @@ private:
     uint64_t nextId_ = 0;
     std::vector<Lingering> lingering_;  // only the gate thread removes from it (it holds indexes while it polls)
     std::list<std::shared_ptr<Serving>> serving_;
+    std::condition_variable served_;  // a connection left serving_
     std::map<std::string, int> arriving_;  // per address: waiting, or serving before the handler
     std::map<std::string, int> reading_;   // per address: serving before the handler
     bool stopping_ = false;
@@ -453,13 +457,19 @@ void GuardedServer::shutdownGate() {
         waiting_.clear();
         for (const Lingering& l : lingering_) httplib::detail::close_socket(l.sock);
         lingering_.clear();
-        // Reads that wait for a body end now; handlers end by themselves (live streams see the server stop)
+        // Reads that wait for a body end now; handlers end by themselves (live streams see the server stop), but
+        // for a client that does not read its answer: it would hold the stop until the write times out, per answer
         for (const auto& s : serving_) {
             if (!s->handling) httplib::detail::shutdown_socket(s->connection.sock);
         }
     }
     wake();
     if (gate_.joinable()) gate_.join();
+    {
+        std::unique_lock lock(mutex_);
+        served_.wait_for(lock, kStopGrace, [this] { return serving_.empty(); });
+        for (const auto& s : serving_) httplib::detail::shutdown_socket(s->connection.sock);
+    }
     if (pool_) pool_->shutdown();
     std::lock_guard lock(mutex_);
     pool_.reset();
@@ -755,6 +765,7 @@ void GuardedServer::serve(std::shared_ptr<Serving> serving) {
     current_ = nullptr;
     std::unique_lock lock(mutex_);
     serving_.remove(serving);
+    served_.notify_all();
     if (!serving->handling) forgetLocked(c.address, true);
     if (keep && !serving->ended && !stopping_) {
         admitLocked(std::move(c), false);  // the next request waits in the gate, not here

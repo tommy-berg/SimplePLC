@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -347,6 +348,8 @@ struct Runtime {
     }
 
     /// The clean stop: the web panel first (its requests end), then the PLC (its links send the substitute values).
+    /// The PLC does not wait longer than kWebStop for the panel: a request that takes its time must not keep the
+    /// programs running, or the outputs on when the process is killed before the substitute values went out.
     /// The objects stay usable afterwards (a closed engine answers "not open"), so a late caller finds no freed memory.
     void stop() {
         if (stopped) return;
@@ -357,13 +360,17 @@ struct Runtime {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
             log::write(log::Level::Debug, "main", "", std::format("{} stopped in {} ms", what, ms));
         };
-        if (web) timed("web panel", [&] { web->stop(); });
-        if (auth) auth->flush(true);  // the tokens' last_used, kept in memory between flushes
+        std::future<void> webStopped;
+        if (web) webStopped = std::async(std::launch::async, [&] { timed("web panel", [&] { web->stop(); }); });
+        if (webStopped.valid()) webStopped.wait_for(kWebStop);
         if (engine) timed("PLCs", [&] { engine->close(); });
+        if (webStopped.valid()) webStopped.get();
+        if (auth) auth->flush(true);  // the tokens' last_used, kept in memory between flushes
     }
 
 private:
     static constexpr std::chrono::seconds kWebRetry{10};
+    static constexpr std::chrono::seconds kWebStop{2};
     bool stopped = false;
     std::chrono::steady_clock::time_point nextWebTry{};
 };

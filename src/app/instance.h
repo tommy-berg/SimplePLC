@@ -127,6 +127,9 @@ public:
     /// start (a cold restart, a setup): a user's or a token's choice becomes the commanded mode (see commandedMode()).
     void open(bool runProgram, const log::Author& by = log::Author::system());
     void close();
+    /// STOP, retentive memory cleared, open again in RUN. Closing waits for the links' last writes (up to seconds),
+    /// and a STOP or RUN commanded meanwhile is newer than the restart: the PLC opens in that mode.
+    void coldRestart(const log::Author& by);
 
     /// Retentive memory, `<dir>/retain.json`: the values of `retain` tags and of RETAIN variables. Written when
     /// they changed since the last write, at most once a second (call it from the main loop) and once more when
@@ -221,6 +224,8 @@ private:
     void openLocked(bool runProgram, const log::Author& by);
     /// Writes `<dir>/mode` (see commandedMode()); a failure is logged, the PLC runs on.
     void recordModeLocked(bool run);
+    /// A RUN or STOP someone commands: recorded, and kept for the PLC to open in when it is being restarted.
+    void commandModeLocked(bool run, const log::Author& by);
     /// `flush`: the links send the substitute values once more before they stop (shutdown); without, they stop
     /// before STOP writes the substitute values (a restart, which must not drive the outputs to them).
     void closeLocked(RetiredLinks& retired, bool flush);
@@ -283,6 +288,7 @@ private:
     std::vector<std::shared_ptr<runtime::Task>> tasks_;  // shared so reloads can run unlocked
     bool open_ = false;
     bool running_ = false;
+    std::optional<bool> restartMode_;  // during a cold restart: the mode it ends in (true: RUN), the newest command's
     std::optional<runtime::FaultInfo> fault_;
     struct Deployment {
         std::vector<runtime::StoredFile> files;  // the files it was compiled with (its own first)

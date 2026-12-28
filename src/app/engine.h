@@ -84,8 +84,8 @@ public:
     std::shared_ptr<Instance> instance() const;
     /// The PLC when `id` is its id, otherwise null.
     std::shared_ptr<Instance> find(std::string_view id) const;
-    /// Cold restart of `instance` (STOP, retentive memory cleared, open again in RUN), under the Engine's lock:
-    /// a setup or a reopen at the same moment waits for it. False when `instance` is no longer the PLC.
+    /// Cold restart of `instance` (see Instance::coldRestart), under the Engine's lifecycle lock: a setup or a
+    /// reopen at the same moment waits for it. False when `instance` is no longer the PLC.
     bool coldRestart(const std::shared_ptr<Instance>& instance, const log::Author& by);
 
     /// Replaces the PLC's configuration, changing only what changed (see Instance::reconfigure). A task

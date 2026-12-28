@@ -35,7 +35,10 @@ using LabelKey = uint64_t;
 constexpr LabelKey signedKey(int64_t v) { return static_cast<uint64_t>(v) ^ (uint64_t{1} << 63); }
 
 
+/// Edits between two names, for "did you mean". Its cost is the product of the lengths: names past the 64
+/// characters allowed (an error of their own) are not compared, only said to be far apart.
 size_t editDistance(std::string_view a, std::string_view b) {
+    if (std::max(a.size(), b.size()) > 64) return a.size() + b.size();
     std::vector<size_t> prev(b.size() + 1), cur(b.size() + 1);
     for (size_t j = 0; j <= b.size(); j++) prev[j] = j;
     for (size_t i = 1; i <= a.size(); i++) {
@@ -237,6 +240,31 @@ private:
 
     // ───────────── Types ─────────────
 
+    /// One declaration being resolved because another needs it: a type made of a type, a constant computed from a
+    /// constant declared below it, a block that contains a block. That recurses, so a chain has a limit, reported once.
+    static constexpr int kMaxChain = 100;
+    struct Chain {
+        Chain(Analyzer& analyzer, SourceLoc use, const std::string& name) : a(analyzer), ok(++analyzer.chain_ <= kMaxChain) {
+            if (ok || a.chainReported_) return;
+            a.chainReported_ = true;
+            a.d_.error("E_LIMIT", use, std::format("'{}' ends a chain of more than {} declarations that each need the next", name, kMaxChain),
+                       "declare constants before the constants that use them, and nest fewer types and blocks in each other");
+        }
+        ~Chain() { a.chain_--; }
+        Chain(const Chain&) = delete;
+        Chain& operator=(const Chain&) = delete;
+        Analyzer& a;
+        bool ok;
+    };
+
+    /// Whether a type nested `depth` levels deep is allowed; E_LIMIT when not.
+    bool depthFits(uint32_t depth, SourceLoc loc, const std::string& name) {
+        if (depth <= TypeTable::kMaxDepth) return true;
+        d_.error("E_LIMIT", loc, std::format("{} nests arrays, structures and blocks more than {} levels deep", name, TypeTable::kMaxDepth),
+                 "nest fewer levels");
+        return false;
+    }
+
     void resolveAllTypes() {
         for (auto& [upper, td] : typeDecls_) resolveUserType(upper, td->loc);
     }
@@ -251,6 +279,8 @@ private:
                      "a type cannot be part of its own definition, directly or through other types");
             return nullptr;
         }
+        Chain chain(*this, use, it->second->spelled);
+        if (!chain.ok) return nullptr;
         inProgress_.insert(upper);
         TypeDecl& td = *it->second;
         const Type* t = buildType(*td.spec, nullptr, td.spelled, true);
@@ -363,6 +393,7 @@ private:
                 const Type* el = spec.element ? buildType(*spec.element, ctx, what) : nullptr;
                 if (!el) return nullptr;
                 if (el->kind == TypeKind::Void) return nullptr;
+                if (!depthFits(el->depth + 1, spec.loc, what)) return nullptr;
                 const Type* t = p_.types.array(el, std::move(dims));
                 if (t->size > kMaxDataBytes) {
                     d_.error("E_LIMIT", spec.loc, std::format("{} takes {} bytes; the limit is 16 MB", t->name, t->size));
@@ -448,6 +479,11 @@ private:
                 Type* t = p_.types.newType();
                 t->kind = TypeKind::Struct;
                 t->name = what;
+                if (spec.fields.empty()) {
+                    // Of no size: nested, it would escape every limit that counts bytes
+                    d_.error("E_SYNTAX", spec.loc, std::format("the structure {} has no members", what), "declare at least one member: name : type;");
+                    return nullptr;
+                }
                 uint64_t offset = 0;  // 64 bits: members of up to 16 MB each must not wrap the sum around
                 uint32_t align = 1;
                 for (VarDecl& decl : spec.fields) {
@@ -471,12 +507,14 @@ private:
                         t->fields.push_back({n.upper, n.spelled, ft, static_cast<uint32_t>(offset), decl.init.get()});
                         offset += ft->size;
                         align = std::max(align, ft->align);
+                        t->depth = std::max(t->depth, ft->depth + 1);
                         if (offset > kMaxDataBytes) {
                             d_.error("E_LIMIT", spec.loc, std::format("{} takes more than 16 MB; the limit is 16 MB", what));
                             return nullptr;
                         }
                     }
                 }
+                if (!depthFits(t->depth, spec.loc, what)) return nullptr;
                 t->align = align;
                 t->size = static_cast<uint32_t>(alignUp64(offset, align));
                 for (Field& f : t->fields) {
@@ -554,6 +592,8 @@ private:
                      "an instance cannot contain itself, directly or through other blocks");
             return false;
         }
+        Chain chain(*this, use, pou.spelled);
+        if (!chain.ok) return false;
         declaring_.insert(&pou);
         Pou& a = *pou.ast;
         DeclState& state = declStates_[&pou];
@@ -811,7 +851,13 @@ private:
     }
 
     void declareGlobal(VarDecl& decl) {
-        if (!globalsDone_.insert(&decl).second) return;
+        if (globalsDone_.count(&decl)) return;
+        Chain chain(*this, decl.names.front().loc, decl.names.front().spelled);
+        if (!chain.ok) {
+            for (const DeclName& n : decl.names) globalsFailed_.insert(n.upper);  // reported; its uses stay quiet
+            return;
+        }
+        globalsDone_.insert(&decl);
         globalsInProgress_.insert(&decl);
         const Type* t = decl.type ? buildType(*decl.type, &globals_, decl.names.front().spelled) : nullptr;
         if (t && !isElementary(baseOf(t)->kind) && baseOf(t)->kind != TypeKind::String && baseOf(t)->kind != TypeKind::Enum) {
@@ -902,8 +948,12 @@ private:
                 }
                 s.storage = Storage::Self;
                 place(s, self);
-                if (s.kind != SymKind::InOut) inst->fields.push_back({s.upper, s.spelled, s.type, s.offset, s.init});
+                if (s.kind == SymKind::InOut) continue;
+                inst->fields.push_back({s.upper, s.spelled, s.type, s.offset, s.init});
+                inst->depth = std::max(inst->depth, s.type->depth + 1);
             }
+            // The program is no type and nests in nothing. Reported once: not again by every block around it
+            if (pou.kind == PouKind::FunctionBlock && !depthFits(inst->depth, pou.ast->loc, pou.spelled)) inst->depth = 0;
             inst->align = selfAlign;
             uint64_t size = alignUp64(std::max<uint64_t>(self, 1), selfAlign);
             if (size > kMaxDataBytes) {
@@ -1874,6 +1924,17 @@ private:
     const Type* typeExpr(ExprPtr& e, const Type* expected, Ctx& ctx) {
         if (!e) return nullptr;
         if (e->type) return e->type;
+        // The parser limits what is written; ADD(a, b, …) written as operators makes the tree higher here
+        struct Level {
+            int& depth;
+            explicit Level(int& d) : depth(d) { depth++; }
+            ~Level() { depth--; }
+        } level(exprDepth_);
+        if (exprDepth_ > kMaxExprDepth) {
+            d_.error("E_LIMIT", e->loc, std::format("an expression more than {} operations deep", kMaxExprDepth),
+                     "split it into several assignments");
+            return nullptr;
+        }
         if (isFlexible(*e)) return typeFlexible(e, expected);
         const Type* t = nullptr;
         switch (e->kind) {
@@ -2290,6 +2351,8 @@ private:
                             return nullptr;
                         }
                         if (!st->second.done.count(decl)) {  // declared below: declare it now, then use it
+                            Chain chain(*this, n.loc, n.spelled);
+                            if (!chain.ok) return nullptr;
                             DeclState& state = st->second;
                             state.inProgress.insert(decl);
                             declareNames(*ctx.pou, *sec, *decl, SymKind::Var, state.order);
@@ -2822,6 +2885,11 @@ private:
             ins.push_back(std::move(a.value));
         }
         SourceLoc loc = e->loc;
+        if (ins.size() > kMaxOperatorInputs) {
+            d_.error("E_LIMIT", loc, std::format("{} with {} inputs; the limit is {}", n, ins.size(), kMaxOperatorInputs),
+                     "split it into several calls, or add up an array in a loop");
+            return Rewrite::Failed;
+        }
         size_t need = (n == "NOT" || n == "MOVE") ? 1 : 2;
         bool extensible = n == "ADD" || n == "MUL" || n == "AND" || n == "OR" || n == "XOR";
         std::string base = n.substr(0, n.find('_'));  // ADD_TIME → ADD
@@ -3423,7 +3491,9 @@ private:
                 std::vector<ExprPtr*> xs(in.begin(), in.end());
                 bool strings = true;
                 for (ExprPtr* x : xs) {
-                    const Type* t = isFlexible(**x) ? nullptr : typed(*x, nullptr);
+                    const Type* t = nullptr;
+                    // One that fails is reported: typing it again (below) would double the work at every level of nesting
+                    if (!isFlexible(**x) && !(t = typed(*x, nullptr))) return nullptr;
                     if (!t || baseOf(t)->kind != TypeKind::String) strings = false;
                 }
                 if (strings) {
@@ -3457,7 +3527,9 @@ private:
                 std::vector<ExprPtr*> xs(in.begin(), in.end());
                 bool strings = true;
                 for (ExprPtr* x : xs) {
-                    const Type* t = isFlexible(**x) ? nullptr : typed(*x, nullptr);
+                    const Type* t = nullptr;
+                    // One that fails is reported: typing it again (below) would double the work at every level of nesting
+                    if (!isFlexible(**x) && !(t = typed(*x, nullptr))) return nullptr;
                     if (!t || baseOf(t)->kind != TypeKind::String) strings = false;
                 }
                 if (strings) {
@@ -3540,6 +3612,11 @@ private:
         }
         return false;
     }
+    static constexpr int kMaxExprDepth = 1000;          ///< with ADD(a, b, …) written as operators (the parser allows 400)
+    static constexpr size_t kMaxOperatorInputs = 400;   ///< of ADD, MUL, AND, OR, XOR: as many as a + b + … may have
+    int exprDepth_ = 0;
+    int chain_ = 0;               ///< declarations being resolved because another needs them (see Chain)
+    bool chainReported_ = false;
     std::set<std::string> inProgress_;
     std::set<PouInfo*> declaring_;
     /// A POU being declared: its VAR CONSTANT declarations by name, which declarations are done or under way.

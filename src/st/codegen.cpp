@@ -38,81 +38,106 @@ uint32_t elementStride(const Type* el) { return alignUp(el->size, std::max<uint3
 
 // ───────────── Initial values ─────────────
 
-void writeInitialValue(uint8_t* dst, const Type* t, const Initializer* init) {
+namespace {
+
+/// The initial values an array's initializer gives its elements, run by run: 3(7) is one run of three.
+struct ElementRuns {
+    const std::vector<ArrayInitElement>* elements = nullptr;  ///< none: no initializer
+    size_t at = 0;
+    uint64_t left = 0;                   ///< elements the current run still covers
+    const Initializer* value = nullptr;  ///< their value; none: not given here
+
+    explicit ElementRuns(const Initializer* init) {
+        if (init && init->kind == Initializer::Kind::Array) elements = &init->elements;
+        settle();
+    }
+    void take(uint64_t n) {
+        left -= n;
+        settle();
+    }
+    void settle() {
+        while (left == 0) {
+            if (!elements || at == elements->size()) {
+                value = nullptr;  // every element after the last one given
+                left = UINT64_MAX;
+                return;
+            }
+            const ArrayInitElement& el = (*elements)[at++];
+            left = el.count ? el.count->as<IntLit>().value : 1;
+            value = el.value.get();
+        }
+    }
+};
+
+/// writeInitialValue() into `dst` that is all zeros. A value comes from the declaration (`init`), else from the
+/// type's default (TYPE … := …), else from the member's or element type's own. Each member and element is written
+/// once, from the first of them that gives it: writing one over the other doubled the work at every nesting level.
+void writeValue(uint8_t* dst, const Type* t, const Initializer* init) {
     const Type* b = baseOf(t);
-    std::memset(dst, 0, t->size);
-    // Defaults of the type
+    const Initializer* fallback = t->defaultInit;
     switch (b->kind) {
-        case TypeKind::Enum:
-            if (!b->enumValues.empty()) Value::ofSigned(b->enumBase->kind, b->enumValues.front().value).store(b, dst);
-            break;
         case TypeKind::Struct:
-            for (const Field& f : b->fields) writeInitialValue(dst + f.offset, f.type, f.init);
-            break;
-        case TypeKind::FunctionBlock:
-            for (const Symbol& s : b->pou->symbols) {
-                if (s.storage == Storage::Self && s.kind != SymKind::InOut) {
-                    writeInitialValue(dst + s.offset, s.type, s.init);
+        case TypeKind::FunctionBlock: {
+            if (!init && !fallback) {  // the usual case, without a list for each of millions of small structures
+                for (const Field& f : b->fields) writeValue(dst + f.offset, f.type, f.init);
+                break;
+            }
+            std::vector<const Initializer*> values;
+            values.reserve(b->fields.size());
+            for (const Field& f : b->fields) values.push_back(f.init);
+            for (const Initializer* from : {fallback, init}) {
+                if (!from || from->kind != Initializer::Kind::Struct) continue;
+                for (const StructInitField& f : from->fields) {
+                    const Field* field = b->field(f.upper);
+                    if (field && f.value) values[static_cast<size_t>(field - b->fields.data())] = f.value.get();
                 }
             }
+            for (size_t i = 0; i < values.size(); i++) writeValue(dst + b->fields[i].offset, b->fields[i].type, values[i]);
             break;
+        }
         case TypeKind::Array: {
             uint64_t count = 1;
             for (const ArrayDim& d : b->dims) count *= d.count();
-            uint32_t stride = elementStride(b->element);
-            std::vector<uint8_t> el(b->element->size);
-            writeInitialValue(el.data(), b->element, nullptr);
-            bool zero = std::all_of(el.begin(), el.end(), [](uint8_t x) { return x == 0; });
-            if (!zero) {
-                for (uint64_t i = 0; i < count; i++) std::memcpy(dst + i * stride, el.data(), el.size());
+            const uint32_t stride = elementStride(b->element);
+            const size_t size = b->element->size;
+            ElementRuns given(init), byDefault(fallback);
+            for (uint64_t i = 0; i < count;) {
+                const uint64_t n = std::min({given.left, byDefault.left, count - i});
+                uint8_t* first = dst + i * stride;
+                writeValue(first, b->element, given.value ? given.value : byDefault.value);
+                if (n > 1 && !std::all_of(first, first + size, [](uint8_t x) { return x == 0; })) {
+                    for (uint64_t k = 1; k < n; k++) std::memcpy(first + k * stride, first, size);
+                }
+                given.take(n);
+                byDefault.take(n);
+                i += n;
             }
             break;
         }
-        default:
-            // A subrange starts at its lower limit (IEC 61131-3), even when 0 is in range
-            if (t->hasRange) {
+        default: {
+            for (const Initializer* from : {init, fallback}) {
+                Value v;
+                if (!from || from->kind != Initializer::Kind::Expr || !from->expr || !evaluateConstant(*from->expr, v)) continue;
+                v.store(b->kind == TypeKind::String ? b : t, dst);
+                return;
+            }
+            if (b->kind == TypeKind::Enum) {
+                if (!b->enumValues.empty()) Value::ofSigned(b->enumBase->kind, b->enumValues.front().value).store(b, dst);
+            } else if (t->hasRange) {
+                // A subrange starts at its lower limit (IEC 61131-3), even when 0 is in range
                 if (isUnsigned(b->kind)) Value::ofUnsigned(b->kind, static_cast<uint64_t>(t->rangeLow)).store(b, dst);
                 else Value::ofSigned(b->kind, t->rangeLow).store(b, dst);
             }
             break;
-    }
-    if (t->defaultInit && t->defaultInit != init) writeInitialValue(dst, t, t->defaultInit);
-    if (!init) return;
-    switch (init->kind) {
-        case Initializer::Kind::Expr: {
-            Value v;
-            if (init->expr && evaluateConstant(*init->expr, v)) {
-                if (b->kind == TypeKind::String) {
-                    std::memset(dst, 0, t->size);
-                    v.store(b, dst);
-                } else {
-                    v.store(t, dst);
-                }
-            }
-            break;
-        }
-        case Initializer::Kind::Array: {
-            if (b->kind != TypeKind::Array) break;
-            uint64_t count = 1;
-            for (const ArrayDim& d : b->dims) count *= d.count();
-            uint32_t stride = elementStride(b->element);
-            uint64_t i = 0;
-            for (const ArrayInitElement& el : init->elements) {
-                uint64_t n = el.count ? el.count->as<IntLit>().value : 1;
-                for (uint64_t k = 0; k < n && i < count; k++, i++) {
-                    if (el.value) writeInitialValue(dst + i * stride, b->element, el.value.get());
-                }
-            }
-            break;
-        }
-        case Initializer::Kind::Struct: {
-            for (const StructInitField& f : init->fields) {
-                const Field* field = b->field(f.upper);
-                if (field && f.value) writeInitialValue(dst + field->offset, field->type, f.value.get());
-            }
-            break;
         }
     }
+}
+
+}  // namespace
+
+void writeInitialValue(uint8_t* dst, const Type* t, const Initializer* init) {
+    std::memset(dst, 0, t->size);
+    writeValue(dst, t, init);
 }
 
 namespace {

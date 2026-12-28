@@ -115,7 +115,7 @@ of its devices and passes every `/plcs/:id/...` request on to the device that ru
 | GET | `/plcs/:id/device` | viewer | the device: model, OS, CPU, memory, storage, network |
 | POST | `/plcs/:id/run` | admin | RUN (after a FAULT: a warm restart) |
 | POST | `/plcs/:id/stop` | admin | STOP; tags with a substitute value get it. The process powers up in the mode commanded last (`/run`, `/stop`, `/restart`): a STOP survives a restart of the process, like on a hardware PLC |
-| POST | `/plcs/:id/restart` | admin | cold restart: tags from 0, variables from their initial values, programs reloaded, RUN |
+| POST | `/plcs/:id/restart` | admin | cold restart: tags from 0, variables from their initial values, programs reloaded, RUN. It can take seconds (the links' last writes); a `/stop` or `/run` sent meanwhile is the newer command, and the PLC ends in that mode |
 | GET | `/plcs/:id/events` | viewer | live values and status (Server-Sent Events); with `?limit=N` or `Accept: application/json`, the newest events instead (see Events) |
 
 **Tags and values**

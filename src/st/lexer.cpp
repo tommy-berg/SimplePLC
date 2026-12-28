@@ -4,6 +4,7 @@
 #include <charconv>
 #include <format>
 #include <limits>
+#include <optional>
 #include <system_error>
 
 #include "vm/arith.h"
@@ -281,7 +282,18 @@ private:
         return t;
     }
 
+    /// The next token. A character that cannot start one is reported and skipped (in a loop: a file full of them,
+    /// such as the zeros a power cut can leave, must not recurse once per character).
     Token next() {
+        while (true) {
+            if (std::optional<Token> t = tokenHere()) return std::move(*t);
+            skipTrivia();
+            if (diags_.full()) return make(Tok::End, pos_, loc());
+        }
+    }
+
+    /// The token at the current position; none when the character there cannot start one (reported, skipped).
+    std::optional<Token> tokenHere() {
         SourceLoc at = loc();
         size_t begin = pos_;
         if (atEnd()) return make(Tok::End, begin, at);
@@ -369,8 +381,7 @@ private:
                                                         : std::format("unexpected character '{}'", c));
             advance();
         }
-        skipTrivia();
-        return next();
+        return std::nullopt;
     }
 
     Token identifierOrTypedLiteral(size_t begin, SourceLoc at) {
